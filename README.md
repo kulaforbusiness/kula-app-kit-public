@@ -347,6 +347,8 @@ standin.advance(60_000);  // the clock cards and emails go by moves on a minute
 standin.cards; standin.cardEvents; standin.reminded; standin.mails; // what Kula keeps
 // The studio's channels (default: Everyone, and one for each location):
 //   new StandInKula({ ..., channels: [{ id: "th_front", title: "Front desk", audience: { labels: ["lb_front"] } }] })
+// The studio kula_me gives; give two studios different ids to test that your app keeps them apart:
+//   new StandInKula({ ..., studio: { name: "Acme", time_zone: "Australia/Melbourne", id: "kw_b", region: "eu" } })
 standin.expireAccess();  // every access token lapses now
 standin.installed = false; // the studio removes the app
 standin.loginHints;        // the login_hint each authorize was sent (null for none), oldest first

@@ -110,6 +110,17 @@ describe("people.directory", () => {
   });
 });
 
+describe("the studio", () => {
+  it("has an id and a region, worked out or given, so two studios of one name stay apart", async () => {
+    const me = await kula.connectAs("olive").me();
+    expect(me.studio).toMatchObject({ region: "au" });
+    expect(me.studio.id).toMatch(/^kw_[a-z2-7]+$/);
+    const studio = { name: me.studio.name, time_zone: me.studio.time_zone };
+    const other = new StandInKula({ manifest, people, studio: { ...studio, id: "kw_other", region: "eu" } });
+    expect((await other.connectAs("olive").me()).studio).toEqual({ ...studio, id: "kw_other", region: "eu" });
+  });
+});
+
 describe("look-only sign-ins", () => {
   it("are the person looking: their own id, read_only, listed once, every write refused", async () => {
     const looking = kula.connectAs("olive", { lookOnly: true });

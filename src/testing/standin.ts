@@ -97,7 +97,8 @@ export interface StandInOptions {
   /** The owner's role map (default: the manifest's own proposal). */
   roles?: Record<string, string[]>;
   base?: string;
-  studio?: { name: string; time_zone: string; region?: string };
+  /** The studio kula_me gives. Its id (`kw_…`, default: worked out from the app and the name) and region (default "au"): give two studios different ids to test an app that keeps each studio apart. */
+  studio?: { name: string; time_zone: string; id?: string; region?: string };
   /** The studio's Inbox channels (default: Everyone, and one for each location). */
   channels?: StandInChannel[];
   locations?: { code: string; name: string }[];
@@ -965,7 +966,7 @@ export class StandInKula {
       ok({
         person: { id: await standInPersonId(m.app_id, person.id), name: person.name, role: person.role, read_only: readOnly },
         studio: {
-          id: await standInId("kw_", m.app_id, this.opts.studio?.name ?? "Stand-in Studio"),
+          id: this.opts.studio?.id ?? (await standInId("kw_", m.app_id, this.opts.studio?.name ?? "Stand-in Studio")),
           name: this.opts.studio?.name ?? "Stand-in Studio",
           time_zone: this.opts.studio?.time_zone ?? "Australia/Melbourne",
           region: this.opts.studio?.region ?? "au",
