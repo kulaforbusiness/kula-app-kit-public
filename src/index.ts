@@ -43,7 +43,24 @@ export {
   type KulaTaughtClass,
   type KulaTaughtClasses,
   type PutOptions,
+  type KulaAudience,
+  type KulaCard,
+  type KulaCardButton,
+  type KulaCardCounts,
+  type KulaCardEvent,
+  type KulaCardEvents,
+  type KulaCardPost,
+  type KulaCardPosted,
+  type KulaCardReminders,
+  type KulaCardTo,
+  type KulaCardWords,
+  type KulaChannel,
+  type KulaDirectoryPerson,
+  type KulaMail,
+  type KulaMailSent,
+  type KulaPeoplePage,
 } from "./connection.js";
+export { canonicalJSON, canonicalRecord, chainOf, verifyChain, type ChainCheck } from "./chain.js";
 export { KulaManifestError, KulaNotAllowed, KulaSignedOut, KulaToolError, KulaUnavailable } from "./errors.js";
 export {
   clientMetadata,
@@ -54,6 +71,8 @@ export {
   MAPPABLE_ROLES,
   FILLS,
   PICTURES,
+  PERMISSIONED_FUNCTIONS,
+  type PermissionedFunction,
   type Action,
   type ActionField,
   type AppSkill,

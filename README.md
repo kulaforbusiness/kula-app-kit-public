@@ -143,6 +143,14 @@ sign-in page, so the person can still sign in there.
 | `xero.billsOf(siteId, contactId, months?)` | `kula_xero_contact_bills` (manifest function `xero.contacts`): the bills to one contact over the last 1 to 24 months (12 by default), newest first: number, dates, status, total, amount due and paid, the day paid in full, the accounts. Reads only. Needs Kula from 14 Dec 2026 |
 | `xero.superOf(siteId, employeeId, months?)` | `kula_xero_employee_super` (manifest function `xero.employees`): one payroll employee's wages and super on each posted pay run over the last 1 to 24 months, newest first. Xero says each payslip's super, not when the fund was paid. Refused `payruns_scope_missing` until the company's payroll sign-in is made again. Reads only. Needs Kula from 14 Dec 2026 |
 | `xero.addContact(approvalId, siteId, ref, {name, abn?, email?})`, `xero.bill(approvalId, siteId, bill)`, `xero.attach(approvalId, siteId, file)` | `kula_xero_contact_create`, `kula_xero_bill`, `kula_xero_bill_file` (manifest function `xero.bills`): writes an approved batch names |
+| `people({site?, role?, label?, q?, after?, limit?})`, `everyone(q?)` | `kula_people` (manifest function `people.directory`): the studio's people by name and their id in this app (`kp_…`, the same as their `me().person.id`), role, sites and labels; no phone, email or photo. `everyone` reads every page |
+| `channels()` | `kula_channels` (`people.directory`): the Inbox channels this person may see, to post a card to |
+| `cards.post({to, card, urgent?, reminders?, client_ref?})` | `kula_card_post` (`inbox.cards`, with its permission in `function_permissions`): a card in people's Inbox, to `{channel}` or `{audience: {sites, roles, labels, people}}`. Kula sends the `reminders`, so the app needs no background job |
+| `cards.update(id, card, ifVersion?)`, `cards.withdraw(id, line?)`, `cards.get(id)` | `kula_card_update`, `kula_card_withdraw`, `kula_card_get` (`inbox.cards`): change it in place (once a minute), withdraw it, read it and its counts |
+| `cards.events({after?, cardId?, limit?})` | `kula_card_events` (`inbox.card_events`): what people did with the cards, oldest first; pass `next` as `after` |
+| `cards.remind(id, {people?, words?})` | `kula_card_remind` (`inbox.remind`, with its permission): one reminder now to those who have not pressed, once a day each |
+| `mail.send({to, subject, words, files?})` | `kula_mail_send` (`mail.send`): one email from "<Studio> via Kula", the person as reply-to, the app's own files attached. The owner and admins only, not a look-only sign-in |
+| `records(c).verify({fromSeq?, toSeq?})` | `app_records_verify`: walks an `append_only` collection's chain. Its records carry `seq` and `chain`; a change or a delete is refused `append_only`. `chainOf` and `verifyChain` work the same chain out from records an app holds |
 | `call(tool, args)` | any tool, by name |
 | `tools()` | what this person may use |
 
@@ -150,7 +158,7 @@ Errors:
 
 | Error | When | What you do |
 |---|---|---|
-| `KulaToolError` (`code`, `message`) | `not_permitted`, `read_only`, `conflict`, `not_found`, `invalid`, `cap_reached`, `rate_limited`; for bills, `bills_not_switched_on`, `not_approved`, `approval_stale`, `not_in_batch`, `already_sent`, `too_many`, `approval_not_found`, `refused` | Show the message, or hide what the person cannot do. |
+| `KulaToolError` (`code`, `message`) | `not_permitted`, `read_only`, `conflict`, `not_found`, `invalid`, `cap_reached`, `rate_limited`, `append_only`, `withdrawn`; for bills, `bills_not_switched_on`, `not_approved`, `approval_stale`, `not_in_batch`, `already_sent`, `too_many`, `approval_not_found`, `refused` | Show the message, or hide what the person cannot do. |
 | `KulaSignedOut` | Kula ended the sign-in | Send them to sign in. |
 | `KulaNotAllowed` | The studio removed the app, or the person's role holds none of its permissions | Sign them out and say so. |
 | `KulaUnavailable` | Kula could not be reached | Try again. |
@@ -332,6 +340,13 @@ standin.kiCalls;          // each KI tool called, with its arguments and who cal
 //   new StandInKula({ ..., queries: { sales_by_rep: (params, person) => [{ rep: "t1", sales: 4 }] } })
 standin.queryCalls;       // each saved query run, with its values and who ran it
 standin.signInAs("sam"); // the next sign-in is Sam's, as if Sam allowed it on their phone
+standin.signInAs("sam", { lookOnly: true }); // a sign-in of Sam's that can only look
+const c = standin.connectAs("sam");          // a KulaConnection as Sam, no browser
+standin.deliver(cardId, "mel"); standin.read(cardId, "mel"); standin.press(cardId, "mel", "ack"); // as Mel's phone would
+standin.advance(60_000);  // the clock cards and emails go by moves on a minute
+standin.cards; standin.cardEvents; standin.reminded; standin.mails; // what Kula keeps
+// The studio's channels (default: Everyone, and one for each location):
+//   new StandInKula({ ..., channels: [{ id: "th_front", title: "Front desk", audience: { labels: ["lb_front"] } }] })
 standin.expireAccess();  // every access token lapses now
 standin.installed = false; // the studio removes the app
 standin.loginHints;        // the login_hint each authorize was sent (null for none), oldest first

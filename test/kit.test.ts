@@ -200,6 +200,17 @@ describe("signing in", () => {
     expect(me).toMatchObject({ person: { name: "Sam Lee", role: "manager", read_only: false }, app: { id: "machine-log" }, permissions: ["use", "manage"] });
   });
 
+  it("a look-only sign-in is the person looking: their own id, read_only, through the browser and its refresh", async () => {
+    const own = await (await (await signedIn("sam")).get("/me")).json() as any;
+    standin.signInAs("sam", { lookOnly: true });
+    const b = new Browser();
+    const me = await (await b.go("/me")).json() as any;
+    expect(me.person).toMatchObject({ id: own.person.id, name: "Sam Lee", read_only: true });
+    expect((await b.run({ action: "put", collection: "faults", data: { machine: "m1" } })).json.code).toBe("read_only");
+    standin.expireAccess();
+    expect(((await (await b.get("/me")).json()) as any).person.read_only).toBe(true);
+  });
+
   it("refuses a callback that is not its own, and a return that leaves the site", async () => {
     standin.signInAs("sam");
     const b = new Browser();
