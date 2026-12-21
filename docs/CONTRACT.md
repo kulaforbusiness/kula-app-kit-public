@@ -87,22 +87,28 @@ what Kula would fill in from a photo, so write them to be read by an owner.
 }
 ```
 
+Every field is required unless its rule starts with "Optional". Each holds the
+kind of value shown, and Kula refuses the whole manifest for any other kind:
+`"files": true` is not an object. An optional field left out, or `null`, is
+empty. The most a text may be is counted in characters, an emoji as one.
+
 | Field | Rule |
 |---|---|
-| `kula_app` | `2` for this model. |
+| `kula_app` | The number `2` for this model. |
 | `app_id` | 3 to 40 lowercase letters, digits and hyphens, starting with a letter. The same in every studio. |
-| `name`, `summary` | What people see: `name` 1 to 60 characters. `summary` is shown as your words, never as Kula's; at most 300 characters. |
+| `name`, `summary` | What people see: `name` 1 to 60 characters. `summary`, which is optional, is shown as your words, never as Kula's; at most 300 characters. |
 | `website` | Where people use your app: `https://`, an origin with no path. While you test, `http://localhost`, `http://127.0.0.1` or `http://[::1]` (any port) is accepted on Kula's development service, never in production ([Testing on your own machine](#testing-on-your-own-machine)). |
-| `client_id` | Your OAuth client: the address of a [Client ID Metadata Document](#client-metadata-document), on the same origin as `website`, with a path and no query. One client is one app: Kula refuses to install an app whose `client_id` another app already uses. |
-| `sign_in` | `tap` (approve on the phone) or `face_id` (approve with Face ID or the phone's passcode). The owner may raise `tap` to `face_id`, never lower it. |
-| `permissions` | 1 to 8. `name` is 2 to 24 lowercase letters, digits and underscores; `summary` 1 to 120 characters. `roles` is the roles you propose for it, from `admin`, `manager`, `staff` and `billing`. The owner may change them at install. **The owner always holds every permission.** |
-| `collections` | 0 to 20 kinds of record your app keeps; a `name` is 2 to 40 lowercase letters, digits and underscores. `read` and `write` each name one of your permissions. `"append_only": true` keeps every record as it was first written ([Append-only collections](#append-only-collections)). `search` names up to 8 top-level fields you will filter on; `unique` names up to 4 fields that together may not repeat within the collection (text compared trimmed and case-blind). A search or unique field's value is text of at most 200 characters, a number, or true or false. |
-| `files` | Present if your app keeps photos or files; `read` and `write` name permissions. |
-| `functions` | Kula's functions beyond records and files ([below](#functions)). `kula_me` needs no entry. |
-| `function_permissions` | For `inbox.cards` and `inbox.remind` (each required when named): the one of your permissions a person needs to use it, `{"inbox.cards": "post", "inbox.remind": "post"}`. No other function takes one. |
-| `kula_tools` | 0 to 8 of [Kula Intelligence's tools](#kula-intelligences-tools) your app reads the studio's data through: `{tool, permission}`, the permission being the one of yours a person needs to use it. |
-| `actions` | 0 to 12 things your app does that Kula may start for a person ([hand-overs](#hand-overs)). `id` is 2 to 40 lowercase letters, digits and underscores; `title` (at most 60 characters) and `summary` (at most 300) are how Kula offers it and how its AI tells when it fits; `permission` is the one of yours a person needs to be offered it; `fields` (up to 20) are the details Kula may fill in, each with what it is (a name as a collection's field, a summary of 1 to 120 characters) and, on an action that takes pictures, optionally `fill`: [what Kula fills it in with from the photo](#what-kula-fills-in-from-a-photo); `pictures` are the kinds of photo it takes, from Kula's look: `paper`, `parcel_label`, `goods`, `machine_plate`, `machine`, `damage_or_hazard`, `screen_or_board`, `person`, `place`, `other`. An action that takes pictures needs `files`: Kula hands a photo over as one of your files. |
-| `skills` | 0 to 4 [skills your app brings](#skills-an-app-brings): `{slug, skill}`, the slug 2 to 30 lowercase letters, digits and hyphens, `skill` the text of a `SKILL.md` (at most 16 KB). |
+| `client_id` | Your OAuth client: the address of a [Client ID Metadata Document](#client-metadata-document), on the same origin as `website`, with a path and no query. Write the origin the same way in both: a port in one (even `:443`) must be in the other. One client is one app: Kula refuses to install an app whose `client_id` another app already uses. |
+| `sign_in` | Optional; `tap` when left out. `tap` (approve on the phone) or `face_id` (approve with Face ID or the phone's passcode). The owner may raise `tap` to `face_id`, never lower it. |
+| `permissions` | 1 to 8. `name` is 2 to 24 lowercase letters, digits and underscores, starting with a letter; `summary` 1 to 120 characters. `roles`, a list which may be left out, is the roles you propose for it, from `admin`, `manager`, `staff` and `billing`. The owner may change them at install. **The owner always holds every permission.** |
+| `collections` | Optional. Up to 20 kinds of record your app keeps; a `name` is 2 to 40 lowercase letters, digits and underscores, starting with a letter. `read` and `write` each name one of your permissions. `"append_only": true` (optional) keeps every record as it was first written ([Append-only collections](#append-only-collections)). `search` (optional) names up to 8 top-level fields you will filter on; `unique` (optional) names up to 4 fields that together may not repeat within the collection (text compared trimmed and case-blind). A field's name is 1 to 40 lowercase letters, digits and underscores, starting with a letter. A search or unique field's value is text of at most 200 characters, a number, or true or false. |
+| `files` | Optional. Present if your app keeps photos or files: an object whose `read` and `write` each name one of your permissions, `{"read": "use", "write": "use"}`. Both are needed. |
+| `functions` | Optional. A list of Kula's functions beyond records and files ([below](#functions)). `kula_me` needs no entry. |
+| `function_permissions` | Optional, unless `functions` names `inbox.cards` or `inbox.remind`. For each of those it names, the one of your permissions a person needs to use it, `{"inbox.cards": "post", "inbox.remind": "post"}`. No other function takes one. |
+| `kula_tools` | Optional. A list of up to 8 of [Kula Intelligence's tools](#kula-intelligences-tools) your app reads the studio's data through, each once: `{tool, permission}`, the permission being the one of yours a person needs to use it. |
+| `actions` | Optional. Up to 12 things your app does that Kula may start for a person ([hand-overs](#hand-overs)). `id` is 2 to 40 lowercase letters, digits and underscores, starting with a letter; `title` (1 to 60 characters) and `summary` (1 to 300) are how Kula offers it and how its AI tells when it fits; `permission` is the one of yours a person needs to be offered it; `fields` (optional, up to 20) are the details Kula may fill in, each with what it is (a name as a collection's field, a summary of 1 to 120 characters) and, on an action that takes pictures, optionally `fill`: [what Kula fills it in with from the photo](#what-kula-fills-in-from-a-photo); `pictures` (optional) are the kinds of photo it takes, from Kula's look: `paper`, `parcel_label`, `goods`, `machine_plate`, `machine`, `damage_or_hazard`, `screen_or_board`, `person`, `place`, `other`. An action that takes pictures needs `files`: Kula hands a photo over as one of your files. |
+| `queries` | Optional. Up to 20 [saved queries](#saved-queries) your app runs over the studio's data: `{id, title, sql, params, permission, max_rows}`. `id` is 2 to 40 lowercase letters, digits and underscores, starting with a letter; `title` 1 to 80 characters; `permission` is the one of yours a person needs to run it; `params` (optional) is a list of up to 16 values it takes; `max_rows` (optional) is 1 to 10,000, and 10,000 when left out. Their text counts towards the manifest's 32 KB. |
+| `skills` | Optional. Up to 4 [skills your app brings](#skills-an-app-brings): `{slug, skill}`, the slug 2 to 30 lowercase letters, digits and single hyphens, starting with a letter, `skill` the text of a `SKILL.md` (at most 16 KB). |
 
 A field Kula does not know is ignored: nothing unknown is ever granted.
 
@@ -187,7 +193,8 @@ app runs it by its id and can never send or change its text.
 ]
 ```
 
-- **Limits.** At most 20 queries, 64 KB each, 10,000 rows at most (`max_rows`).
+- **Limits.** At most 20 queries, all within the manifest's 32 KB; 10,000 rows
+  at most (`max_rows`).
   One statement: nothing after its `;`. No function that runs text
   (`query_to_xml` and its kind), nor one that acts beyond reading
   (`pg_advisory_lock`, `pg_sleep`, `set_config` and their kind); no NATURAL
@@ -195,9 +202,10 @@ app runs it by its id and can never send or change its text.
 - **Values.** Name each as `{{name}}` and declare it in `params`: `date`,
   `int`, `number`, `bool`, `text`, `text_list` or `int_list`, with bounds.
   Postgres binds them; a value is never part of the statement. Kula fills in
-  two itself, which your app can never send: `{{viewer.id}}`, the signed-in
-  person's Kula id, and `{{viewer.sites}}`, their site codes (empty when they
-  are on every site).
+  four itself, which your app can never send: `{{viewer.id}}`, the signed-in
+  person's Kula id; `{{viewer.sites}}`, their site codes (empty when they
+  are on every site); `{{today}}`, the studio's own date; and
+  `{{studio.time_zone}}`.
 - **What the owner approves.** For each query Kula works out what it shows and
   the level it runs at: `analytics` (figures only), `operations` (names and
   contact details) or `admin`. The owner reads one sentence, "Manager and the
@@ -790,6 +798,7 @@ column says.
 | Manifest | Permissions; collections; actions | 1 to 8; 20; 12 | Refused at install |
 | Manifest | Search fields; unique fields; fields per action | 8; 4; 20 | Refused at install |
 | Manifest | Skills; one skill | 4; 16 KB | Refused at install |
+| Manifest | Saved queries; values one takes; rows one run answers | 20; 16; 10,000 | Refused at install |
 | Sign-in | A request waits for the phone | 5 minutes | It ends |
 | Sign-in | Wrong codes on one request | 5 | It ends |
 | Sign-in | A push for one request | once every 30 seconds | Not sent |
