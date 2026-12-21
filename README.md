@@ -366,6 +366,12 @@ pnpm test
 pnpm type-check
 ```
 
+`test/manifest-cases.json` is Kula's word on about a thousand manifests: which
+it accepts, and how it reads them. Kula's own tests write it from its parser,
+and `test/manifest-cases.test.ts` holds `defineManifest` to every case. When one
+fails, the kit is wrong: never edit the file. When Kula's rules change, a new
+copy comes with the change, and the test names its sha256.
+
 ## Licence
 
 Apache License 2.0: see [`LICENSE`](LICENSE).

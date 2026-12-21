@@ -1,10 +1,13 @@
 // The app's manifest ("kula_app": 2), as Kula reads it
 // (docs/CONTRACT.md §1).
 // `defineManifest` checks it the way Kula will, so a mistake shows when the app
-// starts, not when an owner pastes its install link.
+// starts, not when an owner pastes its install link. Kula is right wherever the
+// two differ, and test/manifest-cases.json, which Kula writes, holds this to it.
 
+import { clientAddress, lower, websiteOrigin } from "./address.js";
 import { KulaManifestError } from "./errors.js";
-import { checkQueryDecls } from "./queries.js";
+import { checkQueryDecls, MAX_QUERY_ROWS, QUERIES } from "./queries.js";
+import { bytes, count, fields, list, map, read, TEXT, trim, WHOLE, words, YES_NO, type Shape } from "./read.js";
 
 export type SignIn = "tap" | "face_id";
 
@@ -195,104 +198,109 @@ function fail(message: string): never {
   throw new KulaManifestError(message);
 }
 
-function origin(raw: string): string {
-  let u: URL;
-  try {
-    u = new URL(raw.trim().replace(/\/+$/, ""));
-  } catch {
-    fail("website is the https address where people use the app, with no path (https://your-app.example)");
-  }
-  const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(u.hostname);
-  if (u.username || u.password || (u.pathname && u.pathname !== "/") || u.search || u.hash) {
-    fail("website is the https address where people use the app, with no path (https://your-app.example)");
-  }
-  if (!(u.protocol === "https:" || (u.protocol === "http:" && loopback))) {
-    fail("website is the https address where people use the app (http only on this machine)");
-  }
-  return u.origin;
-}
+/** The kinds of value a manifest's fields hold. */
+const MANIFEST: Shape = fields({
+  kula_app: WHOLE,
+  app_id: TEXT,
+  name: TEXT,
+  summary: TEXT,
+  website: TEXT,
+  client_id: TEXT,
+  sign_in: TEXT,
+  permissions: list(fields({ name: TEXT, summary: TEXT, roles: list(TEXT) })),
+  collections: list(fields({ name: TEXT, read: TEXT, write: TEXT, search: list(TEXT), unique: list(TEXT), append_only: YES_NO })),
+  files: fields({ read: TEXT, write: TEXT }),
+  functions: list(TEXT),
+  function_permissions: map(TEXT),
+  kula_tools: list(fields({ tool: TEXT, permission: TEXT })),
+  actions: list(
+    fields({ id: TEXT, title: TEXT, summary: TEXT, permission: TEXT, fields: list(fields({ name: TEXT, summary: TEXT, fill: TEXT })), pictures: list(TEXT) }),
+  ),
+  skills: list(fields({ slug: TEXT, skill: TEXT })),
+  queries: QUERIES,
+});
+
+/** The most a manifest may be, in bytes: beside its skills, and with them. */
+const MAX_MANIFEST = 32 << 10;
+const MAX_SKILL = 16 << 10;
+const MAX_WHOLE = MAX_MANIFEST + 4 * MAX_SKILL;
 
 /**
  * Checks and normalises a manifest as Kula will. Throws KulaManifestError in
  * words the app's maker can act on.
  */
-export function defineManifest(m: Manifest): Manifest {
+export function defineManifest(given: Manifest): Manifest {
+  const m = read(MANIFEST, given, "", fail) ?? fail("a manifest must be an object");
   if (m.kula_app !== 2) fail('a website app says "kula_app": 2');
-  const appId = m.app_id.trim().toLowerCase();
+  const appId = lower(trim(m.app_id));
   if (!APP_ID.test(appId)) fail("app_id is 3 to 40 lowercase letters, digits and hyphens, starting with a letter");
-  const name = m.name.trim().replace(/\s+/g, " ");
-  if (!name || name.length > 60) fail("name is 1 to 60 characters");
-  const summary = (m.summary ?? "").trim().replace(/\s+/g, " ");
-  if (summary.length > 300) fail("summary is at most 300 characters");
-  const website = origin(m.website);
-  let client: URL;
-  try {
-    client = new URL(m.client_id.trim());
-  } catch {
-    fail("client_id is the https address of the app's client metadata document");
-  }
-  if (client.origin !== website || client.pathname === "/" || client.search || client.hash) {
-    fail(`client_id is the address of the app's client metadata document on the website's own origin (${website}/…)`);
-  }
-  const signIn: SignIn = m.sign_in ?? "tap";
+  const name = words(m.name);
+  if (!name || count(name) > 60) fail("name is 1 to 60 characters");
+  const summary = words(m.summary);
+  if (count(summary) > 300) fail("summary is at most 300 characters");
+  const website =
+    websiteOrigin(trim(m.website)) ??
+    fail("website is the https address where people use the app, with no path (https://your-app.example); http only on this machine (http://localhost)");
+  const clientId =
+    clientAddress(trim(m.client_id), website) ??
+    fail(`client_id is the address of the app's client metadata document on the website's own origin, written the same way (${website}/…)`);
+  const signIn = trim(m.sign_in) || "tap";
   if (signIn !== "tap" && signIn !== "face_id") fail('sign_in is "tap" or "face_id"');
 
-  if (!m.permissions?.length || m.permissions.length > 8) fail("an app has 1 to 8 permissions");
+  const givenPerms = m.permissions ?? [];
+  if (!givenPerms.length || givenPerms.length > 8) fail("an app has 1 to 8 permissions");
   const perms = new Set<string>();
-  const permissions = m.permissions.map((p) => {
-    const pname = p.name.trim();
+  const permissions = givenPerms.map((p) => {
+    const pname = trim(p.name);
     if (!PERMISSION.test(pname)) fail(`permission "${pname}": a name is 2 to 24 lowercase letters, digits and underscores, starting with a letter`);
     if (perms.has(pname)) fail(`permission "${pname}" is named twice`);
     perms.add(pname);
-    const psum = p.summary.trim().replace(/\s+/g, " ");
-    if (!psum || psum.length > 120) fail(`permission "${pname}": its summary is 1 to 120 characters`);
-    const roles = [...new Set((p.roles ?? []).map((r) => r.trim().toLowerCase()).filter((r) => r !== "owner"))].sort();
+    const psum = words(p.summary);
+    if (!psum || count(psum) > 120) fail(`permission "${pname}": its summary is 1 to 120 characters`);
+    const roles = [...new Set((p.roles ?? []).map((r) => lower(trim(r))).filter((r) => r !== "owner"))].sort();
     for (const r of roles) {
       if (!(MAPPABLE_ROLES as readonly string[]).includes(r)) fail(`permission "${pname}": "${r}" is not a role an app's permission can go to (${MAPPABLE_ROLES.join(", ")})`);
     }
     return { name: pname, summary: psum, roles: roles as Role[] };
   });
-  const perm = (what: string, p: string) => {
+  const perm = (what: string, p = "") => {
     if (!perms.has(p)) fail(`${what} names "${p}", which is not one of the app's permissions`);
+    return p;
   };
 
   const cols = m.collections ?? [];
   if (cols.length > 20) fail("an app keeps at most 20 collections");
   const seen = new Set<string>();
   const collections = cols.map((c) => {
-    const cname = c.name.trim();
+    const cname = trim(c.name);
     if (!COLLECTION.test(cname)) fail(`collection "${cname}": a name is 2 to 40 lowercase letters, digits and underscores, starting with a letter`);
     if (seen.has(cname)) fail(`collection "${cname}" is named twice`);
     seen.add(cname);
-    perm(`collection ${cname}'s read`, c.read);
-    perm(`collection ${cname}'s write`, c.write);
-    const fields = (what: string, list: string[] | undefined, max: number) => {
-      const out = [...new Set((list ?? []).map((f) => f.trim()))];
-      if (out.length > max) fail(`collection ${cname}: at most ${max} ${what} fields`);
-      for (const f of out) if (!FIELD.test(f)) fail(`collection ${cname}: ${what} field "${f}" is 1 to 40 lowercase letters, digits and underscores`);
-      return out;
+    const out: Collection = { name: cname, read: perm(`collection ${cname}'s read`, c.read), write: perm(`collection ${cname}'s write`, c.write) };
+    // Counted as they are written: one named twice is still two.
+    const fieldNames = (what: string, named: string[] = [], max: number) => {
+      if (named.length > max) fail(`collection ${cname}: at most ${max} ${what} fields`);
+      const kept = [...new Set(named.map(trim))];
+      for (const f of kept) if (!FIELD.test(f)) fail(`collection ${cname}: ${what} field "${f}" is 1 to 40 lowercase letters, digits and underscores, starting with a letter`);
+      return kept;
     };
-    const out: Collection = { name: cname, read: c.read, write: c.write };
-    const search = fields("search", c.search, 8);
-    const unique = fields("unique", c.unique, 4);
+    const search = fieldNames("search", c.search, 8);
+    const unique = fieldNames("unique", c.unique, 4);
     if (search.length) out.search = search;
     if (unique.length) out.unique = unique;
-    if (c.append_only === true) out.append_only = true;
+    if (c.append_only) out.append_only = true;
     return out;
   });
-  if (m.files) {
-    perm("files' read", m.files.read);
-    perm("files' write", m.files.write);
-  }
-  const functions = [...new Set((m.functions ?? []).map((f) => f.trim()))].sort();
+  const files = m.files && { read: perm("files' read", m.files.read), write: perm("files' write", m.files.write) };
+  const functions = [...new Set((m.functions ?? []).map(trim))].sort();
   for (const f of functions) {
     if (!(FUNCTIONS as readonly string[]).includes(f)) fail(`"${f}" is not a function Kula offers an app; they are ${FUNCTIONS.join(", ")}`);
   }
 
   const fnPerms: Partial<Record<PermissionedFunction, string>> = {};
   for (const [rawFn, rawPerm] of Object.entries(m.function_permissions ?? {})) {
-    const fn = rawFn.trim();
-    const p = String(rawPerm ?? "").trim();
+    const fn = trim(rawFn);
+    const p = trim(rawPerm);
     if (!(PERMISSIONED_FUNCTIONS as readonly string[]).includes(fn)) fail(`function_permissions: "${fn}" takes no permission; only ${PERMISSIONED_FUNCTIONS.join(" and ")} do`);
     if (!functions.includes(fn)) fail(`function_permissions names "${fn}", which functions does not`);
     if (!perms.has(p)) fail(`function_permissions: ${fn} needs "${p}", which is not one of the app's permissions`);
@@ -307,8 +315,8 @@ export function defineManifest(m: Manifest): Manifest {
   const toolNames = new Set<string>();
   const kulaTools = toolDecls
     .map((d) => {
-      const tool = d.tool.trim();
-      const permission = d.permission.trim();
+      const tool = trim(d.tool);
+      const permission = trim(d.permission);
       if (!(KI_TOOLS as readonly string[]).includes(tool)) fail(`"${tool}" is not a Kula Intelligence tool an app may use; they are ${KI_TOOLS.join(", ")}`);
       perm(`kula_tools ${tool}`, permission);
       if (toolNames.has(tool)) fail(`kula_tools names ${tool} twice`);
@@ -321,27 +329,27 @@ export function defineManifest(m: Manifest): Manifest {
   if (acts.length > 12) fail("an app offers at most 12 actions");
   const actionIds = new Set<string>();
   const actions = acts.map((a) => {
-    const id = a.id.trim();
+    const id = trim(a.id);
     if (!COLLECTION.test(id)) fail(`action "${id}": an id is 2 to 40 lowercase letters, digits and underscores, starting with a letter`);
     if (actionIds.has(id)) fail(`action "${id}" is named twice`);
     actionIds.add(id);
-    const title = a.title.trim().replace(/\s+/g, " ");
-    if (!title || title.length > 60) fail(`action "${id}": its title is 1 to 60 characters`);
-    const asum = a.summary.trim().replace(/\s+/g, " ");
-    if (!asum || asum.length > 300) fail(`action "${id}": its summary is 1 to 300 characters`);
-    perm(`action ${id}`, a.permission.trim());
+    const title = words(a.title);
+    if (!title || count(title) > 60) fail(`action "${id}": its title is 1 to 60 characters`);
+    const asum = words(a.summary);
+    if (!asum || count(asum) > 300) fail(`action "${id}": its summary is 1 to 300 characters`);
+    const permission = perm(`action ${id}`, trim(a.permission));
     const fs = a.fields ?? [];
     if (fs.length > 20) fail(`action "${id}": at most 20 fields`);
     const fnames = new Set<string>();
     const fields = fs.map((f) => {
-      const fname = f.name.trim();
+      const fname = trim(f.name);
       if (!FIELD.test(fname)) fail(`action "${id}": field "${fname}" is 1 to 40 lowercase letters, digits and underscores, starting with a letter`);
       if (fnames.has(fname)) fail(`action "${id}": field "${fname}" is named twice`);
       fnames.add(fname);
-      const fsum = f.summary.trim().replace(/\s+/g, " ");
-      if (!fsum || fsum.length > 120) fail(`action "${id}": field "${fname}"'s summary is 1 to 120 characters`);
+      const fsum = words(f.summary);
+      if (!fsum || count(fsum) > 120) fail(`action "${id}": field "${fname}"'s summary is 1 to 120 characters`);
       const field: ActionField = { name: fname, summary: fsum };
-      const fill = (f.fill ?? "").trim().toLowerCase();
+      const fill = lower(trim(f.fill));
       if (fill) {
         if (!(FILLS as readonly string[]).includes(fill)) fail(`action "${id}": field "${fname}"'s fill is what Kula fills it in with from the photo: ${FILLS.join(", ")}`);
         if (!a.pictures?.length) fail(`action "${id}": field "${fname}" is filled in from a photo, so the action must take pictures`);
@@ -349,12 +357,12 @@ export function defineManifest(m: Manifest): Manifest {
       }
       return field;
     });
-    const pictures = [...new Set((a.pictures ?? []).map((p) => p.trim().toLowerCase()))];
+    const pictures = [...new Set((a.pictures ?? []).map((p) => lower(trim(p))))];
     for (const p of pictures) {
       if (!(PICTURES as readonly string[]).includes(p)) fail(`action "${id}": "${p}" is not a kind of picture Kula names (${PICTURES.join(", ")})`);
     }
-    if (pictures.length && !m.files) fail(`action "${id}" takes pictures, so the app must keep files: Kula hands a photo over as one of the app's files`);
-    const out: Action = { id, title, summary: asum, permission: a.permission.trim() };
+    if (pictures.length && !files) fail(`action "${id}" takes pictures, so the app must keep files: Kula hands a photo over as one of the app's files`);
+    const out: Action = { id, title, summary: asum, permission };
     if (fields.length) out.fields = fields;
     if (pictures.length) out.pictures = pictures as Picture[];
     return out;
@@ -364,36 +372,53 @@ export function defineManifest(m: Manifest): Manifest {
   if (sks.length > 4) fail("an app brings at most 4 skills");
   const skillSlugs = new Set<string>();
   const skills = sks.map((sk) => {
-    const slug = sk.slug.trim();
-    if (!/^[a-z][a-z0-9-]{1,29}$/.test(slug)) fail(`skill "${slug}": a slug is 2 to 30 lowercase letters, digits and hyphens, starting with a letter`);
+    const slug = trim(sk.slug);
+    const skill = sk.skill ?? "";
+    if (!/^[a-z][a-z0-9-]{1,29}$/.test(slug) || slug.includes("--")) fail(`skill "${slug}": a slug is 2 to 30 lowercase letters, digits and single hyphens, starting with a letter`);
     if (skillSlugs.has(slug)) fail(`skill "${slug}" is named twice`);
     skillSlugs.add(slug);
-    if (!sk.skill.trim() || new TextEncoder().encode(sk.skill).length > 16 << 10) fail(`skill "${slug}": a skill is a SKILL.md of at most 16 KB`);
-    checkSkillText(slug, sk.skill, new Set(actions.map((a) => a.id)));
-    return { slug, skill: sk.skill };
+    if (!trim(skill) || bytes(skill) > MAX_SKILL) fail(`skill "${slug}": a skill is a SKILL.md of at most 16 KB`);
+    checkSkillText(slug, skill, new Set(actions.map((a) => a.id)));
+    return { slug, skill };
   });
 
-  const queries = checkQueryDecls(m.queries ?? [], perms, fail);
+  const queries = checkQueryDecls(m.queries, perms, fail);
 
   const out: Manifest = {
     kula_app: 2,
     app_id: appId,
     name,
     website,
-    client_id: client.href,
+    client_id: clientId,
     sign_in: signIn,
     permissions,
   };
   if (summary) out.summary = summary;
   if (collections.length) out.collections = collections;
-  if (m.files) out.files = { read: m.files.read, write: m.files.write };
+  if (files) out.files = files;
   if (functions.length) out.functions = functions as KulaFunction[];
   if (Object.keys(fnPerms).length) out.function_permissions = Object.fromEntries(PERMISSIONED_FUNCTIONS.filter((f) => fnPerms[f]).map((f) => [f, fnPerms[f]]));
   if (kulaTools.length) out.kula_tools = kulaTools;
   if (actions.length) out.actions = actions;
   if (skills.length) out.skills = skills;
   if (queries.length) out.queries = queries;
+  if (keptBytes(out) > MAX_MANIFEST) fail("the manifest is more than 32 KB without its skills, its queries included");
+  if (bytes(JSON.stringify(out)) > MAX_WHOLE) fail("the manifest is more than 96 KB with its skills");
   return out;
+}
+
+/**
+ * How many bytes a manifest is as Kula keeps it, without its skills: every
+ * query's max_rows is written, a value's empty fields are not, and <, > and &
+ * take six bytes each, as a line or paragraph separator does.
+ */
+function keptBytes(m: Manifest): number {
+  const queries = m.queries?.map((q) => ({
+    ...q,
+    max_rows: q.max_rows ?? MAX_QUERY_ROWS,
+    params: q.params?.map((p) => ({ name: p.name, type: p.type, ...Object.fromEntries(Object.entries(p).filter(([, v]) => (Array.isArray(v) ? v.length : v))) })),
+  }));
+  return bytes(JSON.stringify({ ...m, queries, skills: undefined }).replace(/[<>&\u2028\u2029]/g, "\\u0000"));
 }
 
 /**
@@ -405,10 +430,12 @@ export function defineManifest(m: Manifest): Manifest {
  * again when the owner approves the app.
  */
 function checkSkillText(slug: string, text: string, actions: Set<string>): void {
-  const fm = /^---\r?\n([\s\S]*?)\r?\n---/.exec(text.trimStart());
+  // Kula wants the first line to be "---" itself: no blank line before it, no Windows line end.
+  const fm = /^\ufeff*---\n([\s\S]*?)\n---/.exec(text);
   if (!fm) fail(`skill "${slug}": a SKILL.md starts with its frontmatter between two --- lines`);
   const head = fm![1];
-  const tools = [...head.matchAll(/^\s*(?:-\s*)?tool:\s*["']?([A-Za-z0-9_.-]+)["']?\s*$/gm)].map((m) => m[1]);
+  if (!/^["']?name["']?[ \t]*:/m.test(head)) fail(`skill "${slug}": its frontmatter gives it a name`);
+  const tools = [...head.matchAll(/(?:^|[{,])\s*(?:-\s*)?tool:\s*["']?([A-Za-z0-9_.-]+)["']?\s*(?:#.*)?(?=$|[,}])/gm)].map((m) => m[1]);
   if (!tools.includes("ops_app_handover")) fail(`skill "${slug}": an app's skill ends by handing over to the app (ops_app_handover)`);
   for (const t of tools) {
     if (t !== "ops_app_handover") fail(`skill "${slug}": an app's skill uses no Kula tool but ops_app_handover; it names ${t}`);
