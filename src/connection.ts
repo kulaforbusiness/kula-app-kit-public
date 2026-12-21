@@ -7,6 +7,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport, StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { CfWorkerJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/cfworker";
 import { KulaNotAllowed, KulaSignedOut, KulaToolError, KulaUnavailable } from "./errors.js";
+import type { ChainCheck } from "./chain.js";
 import type { Fetch } from "./oauth.js";
 
 export interface KulaMe {
@@ -20,9 +21,21 @@ export interface KulaMe {
     id: string;
     name: string;
     role: string;
+    /**
+     * This sign-in can only look, and every write is refused `read_only`.
+     * Looking only belongs to the sign-in, not the person: `id`, `name` and
+     * `role` are the person's own, and `people()` lists them once, as themselves.
+     */
     read_only: boolean;
   };
-  studio: { name: string; time_zone: string };
+  studio: {
+    /** The studio's lasting id in this app (`kw_` and 26 letters and digits): keep the studio's shared data under it. */
+    id?: string;
+    name: string;
+    time_zone: string;
+    /** Where the studio's data lives: `au`, `us` or `eu` today. */
+    region?: string;
+  };
   app: { id: string; name: string };
   /** The app's permissions this person holds. */
   permissions: string[];
@@ -365,6 +378,10 @@ export interface KulaRecord<T = Record<string, unknown>> {
   created_by: string;
   updated_at: string;
   updated_by: string;
+  /** An append-only record's place in its collection, from 1. */
+  seq?: number;
+  /** An append-only record's link in the hash chain (lowercase hex SHA-256). */
+  chain?: string;
 }
 
 export interface KulaPage<T> {
@@ -411,6 +428,166 @@ export interface KulaHandoff {
   opened_at?: string;
   /** Who made it, by name. */
   made_by: string;
+}
+
+/** One of the studio's people as an app sees them (`kula_people`): names only. */
+export interface KulaDirectoryPerson {
+  /** Their id in this app (`kp_…`), the same as `me().person.id` when they sign in. */
+  id: string;
+  name: string;
+  role: string;
+  /** Location codes they work at (none: all). */
+  sites: string[];
+  /** Label ids. */
+  labels: string[];
+}
+
+export interface KulaPeoplePage {
+  people: KulaDirectoryPerson[];
+  /** Pass as `after` for the next page; "" when there is none. */
+  next: string;
+}
+
+/** Who an audience covers: every person a site, a role and a label all take in (each left empty takes in everyone). */
+export interface KulaAudience {
+  sites: string[];
+  roles: string[];
+  labels: string[];
+}
+
+/** An Inbox channel this person may see (`kula_channels`). */
+export interface KulaChannel {
+  id: string;
+  title: string;
+  /** null: only the people who joined. */
+  audience: KulaAudience | null;
+  /** everyone | managers | apps_only */
+  posting: string;
+  members: number;
+}
+
+export interface KulaCardButton {
+  id: string;
+  /** 1 to 24 characters. */
+  label: string;
+  style?: "primary" | "secondary";
+  /** "app": opens the website signed in, on `?kula_card=<card id>`. Any other button is a press. */
+  opens?: "app";
+}
+
+/** A card's words, as the app sends them. */
+export interface KulaCardWords {
+  /** 1 to 80 characters. */
+  title: string;
+  /** At most 600. */
+  summary?: string;
+  /** At most 80. */
+  status_line?: string;
+  tone?: "neutral" | "attention" | "done";
+  /** One of the app's own photos, by file id. */
+  photo?: string;
+  /** Up to 3. */
+  buttons?: KulaCardButton[];
+}
+
+/** Reminders Kula sends, so the app needs no background job. */
+export interface KulaCardReminders {
+  /** Remind until this press button is pressed (any button when none). */
+  until_pressed?: string;
+  /** 4 or more. */
+  first_after_hours: number;
+  /** 4 or more when max > 1. */
+  every_hours?: number;
+  /** 1 to 5. */
+  max: number;
+  /** Once a person's reminders are spent, tell their site's managers who is still waiting. */
+  then_tell?: "managers";
+  /** ISO time, in the future. */
+  stop_at?: string;
+}
+
+/** Where a card goes: a channel, or everyone an audience covers and the people named (each in their own thread with the app). */
+export type KulaCardTo = { channel: string } | { audience: Partial<KulaAudience> & { people?: string[] } };
+
+export interface KulaCardPost {
+  to: KulaCardTo;
+  card: KulaCardWords;
+  /** Breaks through quiet hours: the owner or an admin only, 3 a day. */
+  urgent?: boolean;
+  reminders?: KulaCardReminders;
+  /** A retry with the same reference answers the first card, `replayed`. */
+  client_ref?: string;
+}
+
+export interface KulaCardPosted {
+  card_id: string;
+  /** The channel's thread, or the one person's thread when it reached one person; "" otherwise. */
+  thread_id: string;
+  reached: number;
+  replayed: boolean;
+}
+
+/** A card as its app reads it. */
+export interface KulaCard {
+  id: string;
+  version: number;
+  app: { id: string; name: string };
+  title: string;
+  summary: string;
+  status_line: string;
+  tone: "neutral" | "attention" | "done";
+  photo_file_id: string | null;
+  buttons: KulaCardButton[];
+  channel_id: string | null;
+  urgent: boolean;
+  reminders: KulaCardReminders | null;
+  withdrawn: { at: string; line: string } | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface KulaCardCounts {
+  card: KulaCard;
+  reached: number;
+  delivered: number;
+  read: number;
+  /** How many have pressed each button now. */
+  pressed: Record<string, number>;
+}
+
+export interface KulaCardEvent {
+  id: string;
+  card_id: string;
+  /** The person's id in this app. */
+  person: string;
+  kind: "delivered" | "read" | "opened" | "pressed" | "reminded" | "escalated";
+  button?: string;
+  at: string;
+  /** phone | mac | shared device */
+  device?: string;
+}
+
+export interface KulaCardEvents {
+  events: KulaCardEvent[];
+  /** Pass as `after` for the next page; "" when there is none. */
+  next: string;
+}
+
+/** An email to send (`kula_mail_send`). */
+export interface KulaMail {
+  /** 1 to 5 addresses the person typed. */
+  to: string[];
+  /** 1 to 200 characters. */
+  subject: string;
+  words: string;
+  /** The app's own files, 25 MB in all. */
+  files?: string[];
+}
+
+export interface KulaMailSent {
+  /** false: queued, and Kula keeps trying. */
+  sent: boolean;
+  message_id: string;
 }
 
 export interface PutOptions {
@@ -633,6 +810,16 @@ export class KulaConnection {
       delete: async (id: string, ifVersion?: number): Promise<void> => {
         await this.call("app_records_delete", { collection, id, ...(ifVersion !== undefined ? { if_version: ifVersion } : {}) });
       },
+      /**
+       * Walks an append-only collection's hash chain (`app_records_verify`),
+       * at most 100,000 records: `head` is the fingerprint an evidence pack prints.
+       */
+      verify: (range: { fromSeq?: number; toSeq?: number } = {}): Promise<ChainCheck> =>
+        this.call<ChainCheck>("app_records_verify", {
+          collection,
+          ...(range.fromSeq !== undefined ? { from_seq: range.fromSeq } : {}),
+          ...(range.toSeq !== undefined ? { to_seq: range.toSeq } : {}),
+        }),
     };
   }
 
@@ -792,6 +979,64 @@ export class KulaConnection {
           content_base64: toBase64(f.bytes),
         })
       ).status,
+  };
+
+  /**
+   * The studio's people by name and their id in this app, in pages (needs
+   * `people.directory`). No phone, email or photo. A look-only sign-in is
+   * never a person of its own: its person is listed once.
+   */
+  people(q: { site?: string; role?: string; label?: string; q?: string; after?: string; limit?: number } = {}): Promise<KulaPeoplePage> {
+    return this.call<KulaPeoplePage>("kula_people", { ...q });
+  }
+
+  /** Every page of `people()`, together. */
+  async everyone(q: { site?: string; role?: string; label?: string; q?: string } = {}): Promise<KulaDirectoryPerson[]> {
+    const out: KulaDirectoryPerson[] = [];
+    let after = "";
+    for (let i = 0; i < 1000; i++) {
+      const page = await this.people({ ...q, limit: 200, ...(after ? { after } : {}) });
+      out.push(...page.people);
+      if (!page.next) break;
+      after = page.next;
+    }
+    return out;
+  }
+
+  /** The Inbox channels this person may see, to post a card to (needs `people.directory`). */
+  async channels(): Promise<KulaChannel[]> {
+    return (await this.call<{ channels: KulaChannel[] }>("kula_channels")).channels;
+  }
+
+  /**
+   * Cards in people's Inbox. `post`, `update`, `withdraw` and `get` need
+   * `inbox.cards` (and its permission in `function_permissions`); `events`
+   * needs `inbox.card_events`; `remind` needs `inbox.remind`. Writes are
+   * refused to a look-only sign-in.
+   */
+  readonly cards = {
+    post: (p: KulaCardPost): Promise<KulaCardPosted> => this.call<KulaCardPosted>("kula_card_post", { ...p }),
+    /** Replaces the card's words in place (version rises); moves no thread and tells nobody. Once a minute, 200 in all. */
+    update: async (cardId: string, card: KulaCardWords, ifVersion?: number): Promise<KulaCard> =>
+      (await this.call<{ card: KulaCard }>("kula_card_update", { card_id: cardId, card, ...(ifVersion !== undefined ? { if_version: ifVersion } : {}) })).card,
+    /** Withdraws it: the line given (80; "Withdrawn by <app>" when none), and its reminders stop. */
+    withdraw: async (cardId: string, line?: string): Promise<KulaCard> =>
+      (await this.call<{ card: KulaCard }>("kula_card_withdraw", { card_id: cardId, ...(line ? { line } : {}) })).card,
+    get: (cardId: string): Promise<KulaCardCounts> => this.call<KulaCardCounts>("kula_card_get", { card_id: cardId }),
+    /** What people did with the app's cards, oldest first; pass `next` as `after`. */
+    events: (q: { after?: string; cardId?: string; limit?: number } = {}): Promise<KulaCardEvents> =>
+      this.call<KulaCardEvents>("kula_card_events", { ...(q.after ? { after: q.after } : {}), ...(q.cardId ? { card_id: q.cardId } : {}), ...(q.limit ? { limit: q.limit } : {}) }),
+    /** One reminder now, from a person's tap, to those given (else everyone it reached) who have not pressed. Once a day per person. */
+    remind: (cardId: string, o: { people?: string[]; words?: string } = {}): Promise<{ reminded: number; skipped: number }> =>
+      this.call<{ reminded: number; skipped: number }>("kula_card_remind", { card_id: cardId, ...(o.people ? { people: o.people } : {}), ...(o.words ? { words: o.words } : {}) }),
+  };
+
+  /**
+   * Email from "<Studio> via Kula", the signed-in person as reply-to (needs
+   * `mail.send`; the owner and admins only, not a look-only sign-in). 20 a day.
+   */
+  readonly mail = {
+    send: (m: KulaMail): Promise<KulaMailSent> => this.call<KulaMailSent>("kula_mail_send", { to: m.to, subject: m.subject, words: m.words, ...(m.files?.length ? { files: m.files } : {}) }),
   };
 
   readonly jobs = {

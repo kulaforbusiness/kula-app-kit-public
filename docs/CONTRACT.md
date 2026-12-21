@@ -96,9 +96,10 @@ what Kula would fill in from a photo, so write them to be read by an owner.
 | `client_id` | Your OAuth client: the address of a [Client ID Metadata Document](#client-metadata-document), on the same origin as `website`, with a path and no query. One client is one app: Kula refuses to install an app whose `client_id` another app already uses. |
 | `sign_in` | `tap` (approve on the phone) or `face_id` (approve with Face ID or the phone's passcode). The owner may raise `tap` to `face_id`, never lower it. |
 | `permissions` | 1 to 8. `name` is 2 to 24 lowercase letters, digits and underscores; `summary` 1 to 120 characters. `roles` is the roles you propose for it, from `admin`, `manager`, `staff` and `billing`. The owner may change them at install. **The owner always holds every permission.** |
-| `collections` | 0 to 20 kinds of record your app keeps; a `name` is 2 to 40 lowercase letters, digits and underscores. `read` and `write` each name one of your permissions. `search` names up to 8 top-level fields you will filter on; `unique` names up to 4 fields that together may not repeat within the collection (text compared trimmed and case-blind). A search or unique field's value is text of at most 200 characters, a number, or true or false. |
+| `collections` | 0 to 20 kinds of record your app keeps; a `name` is 2 to 40 lowercase letters, digits and underscores. `read` and `write` each name one of your permissions. `"append_only": true` keeps every record as it was first written ([Append-only collections](#append-only-collections)). `search` names up to 8 top-level fields you will filter on; `unique` names up to 4 fields that together may not repeat within the collection (text compared trimmed and case-blind). A search or unique field's value is text of at most 200 characters, a number, or true or false. |
 | `files` | Present if your app keeps photos or files; `read` and `write` name permissions. |
 | `functions` | Kula's functions beyond records and files ([below](#functions)). `kula_me` needs no entry. |
+| `function_permissions` | For `inbox.cards` and `inbox.remind` (each required when named): the one of your permissions a person needs to use it, `{"inbox.cards": "post", "inbox.remind": "post"}`. No other function takes one. |
 | `kula_tools` | 0 to 8 of [Kula Intelligence's tools](#kula-intelligences-tools) your app reads the studio's data through: `{tool, permission}`, the permission being the one of yours a person needs to use it. |
 | `actions` | 0 to 12 things your app does that Kula may start for a person ([hand-overs](#hand-overs)). `id` is 2 to 40 lowercase letters, digits and underscores; `title` (at most 60 characters) and `summary` (at most 300) are how Kula offers it and how its AI tells when it fits; `permission` is the one of yours a person needs to be offered it; `fields` (up to 20) are the details Kula may fill in, each with what it is (a name as a collection's field, a summary of 1 to 120 characters) and, on an action that takes pictures, optionally `fill`: [what Kula fills it in with from the photo](#what-kula-fills-in-from-a-photo); `pictures` are the kinds of photo it takes, from Kula's look: `paper`, `parcel_label`, `goods`, `machine_plate`, `machine`, `damage_or_hazard`, `screen_or_board`, `person`, `place`, `other`. An action that takes pictures needs `files`: Kula hands a photo over as one of your files. |
 | `skills` | 0 to 4 [skills your app brings](#skills-an-app-brings): `{slug, skill}`, the slug 2 to 30 lowercase letters, digits and hyphens, `skill` the text of a `SKILL.md` (at most 16 KB). |
@@ -121,6 +122,11 @@ models it is offered to. A website app (this model) may name:
 | `xero.contacts` | `kula_xero_contacts`, `kula_xero_contact_bills`, `kula_xero_contact_create` | yes | Find the people the app pays among the studio's Xero contacts, and add a missing one (a name, an ABN and an email, nothing else) after a [Face ID approval](#a-fresh-face-id-for-a-batch). The owner and admins only. |
 | `xero.employees` | `kula_xero_employees`, `kula_xero_employee_super` | no | Find the people the app pays among the company's Xero Payroll employees, by email first, else by name: each one's id, name and status, nothing else of their record. Reads only; Kula's bills switch for the business. The owner and admins only. |
 | `xero.bills` | `kula_xero_setup`, `kula_approval_ask`, `kula_approval`, `kula_xero_bill`, `kula_xero_bill_file` | yes | Put the app's bills in the studio's Xero books, Awaiting payment, with their PDF or XML, after a [Face ID approval](#a-fresh-face-id-for-a-batch). Never changes, voids or pays a bill. The owner and admins only; off until Kula switches bills on for the business. |
+| `people.directory` | `kula_people`, `kula_channels` | no | The studio's people by name and their id in your app (no phone, email or photo), and the Inbox channels this person may see. Any of your permission holders. |
+| `inbox.cards` | `kula_card_post`, `kula_card_update`, `kula_card_withdraw`, `kula_card_get` | yes | Post a card in people's Inbox, change it in place, withdraw it, read its counts ([App cards](#app-cards)). Holders of the permission `function_permissions` names. |
+| `inbox.card_events` | `kula_card_events` | no | What people did with your cards (delivered, read, opened, pressed, reminded, escalated), kept 400 days. Any of your permission holders. |
+| `inbox.remind` | `kula_card_remind` | yes | Remind the people who have not pressed a card, now, from a person's tap. Holders of the permission `function_permissions` names. |
+| `mail.send` | `kula_mail_send` | yes | Send one email from "<Studio> via Kula" with the signed-in person as reply-to, your own files attached. The owner and admins only, not from a look-only sign-in. |
 | `jobs.add` | `jobs_add` | yes | Add a job to Work for a label, a named person, or whoever works at a location next. |
 | `jobs.cancel` | `jobs_cancel` | yes | Cancel one of the app's own open jobs. |
 | `jobs.list_own` | `jobs_list_own` | no | The jobs the app added. |
@@ -602,6 +608,8 @@ app and the person.
 | Tool error `conflict` | A `version` or `unique` clash. | Read again and retry, or tell the person. |
 | Tool error `not_found` | No such record, or not yours to see: the same answer. | |
 | Tool error `invalid` | An argument Kula will not take; the message says which. | Fix the call. |
+| Tool error `append_only` | A change to, or a delete of, a record in an append-only collection. | Write a new record instead. |
+| Tool error `withdrawn` | The card was withdrawn. | Post a new one. |
 | Tool error `cap_reached` | A limit is reached (records, files, unopened hand-overs, jobs). | Tell the person. |
 | Tool error `rate_limited` | The jobs functions only: more than 120 job calls a minute from your app in the studio. | Slow down. |
 
@@ -616,7 +624,7 @@ refusal comes before any tool runs, and its body is JSON
 
 | Tool | Needs | Does |
 |---|---|---|
-| `kula_me` | always | Who is signed in and what they hold: `{person: {id, name, role, read_only}, studio: {name, time_zone}, app: {id, name}, permissions: [...]}`. `person.id` is the person's [id in your app](#a-persons-id-in-your-app). |
+| `kula_me` | always | Who is signed in and what they hold: `{person: {id, name, role, read_only}, studio: {id, name, time_zone, region}, app: {id, name}, permissions: [...]}`. `person.id` is the person's [id in your app](#a-persons-id-in-your-app). `studio.id` is the studio's own id in your app, `kw_` and 26 lower-case letters and digits: taken from the signed-in person's token, never from anything your app sends, the same for everyone in the studio and every time, and different in every other app (keep the studio's shared data under it). `studio.region` is where the studio's data lives, Kula's code for its region: `au`, `us` or `eu` today, perhaps more later. |
 | `kula_locations` | `kula.locations` | The studio's locations this person works at, by `code` and `name` (all of them for an owner or admin). |
 | `kula_clubs` | `kula.clubs` | Where each of the studio's clubs is (its booking system's locations with a street address): `{clubs: [{id, name, street, suburb, postcode, lat?, lng?, how?, how_words, map_url?}], can_set, checked, line}`. `how` is `found` (from its address), `checked` or `set`; `how_words` and `line` are to show as they are. Offered to managers and above. |
 | `kula_club_place` | `kula.club_place` | The owner or an admin says where a club is: `{club_id, how: "checked"}` keeps the position found; `{club_id, how: "set", position}` keeps the one given, as coordinates or a Google or Apple Maps link that carries them. Answers as `kula_clubs` does. Kula keeps it as the studio's own (it is what tells which club a photo was taken at) and writes it in the audit trail with the app's id. |
@@ -643,6 +651,16 @@ refusal comes before any tool runs, and its body is JSON
 | `app_files_get` | `files` | A file and its bytes. |
 | `app_files_delete` | `files` | Remove a file. |
 | `app_handoff_get` | `actions` | What Kula handed over, by the id your website was opened with: `{handoff: {id, action, title, said, fields, understanding, site_id, file_ids, source, created_at, expires_at, opened_at}, made_by}`. Only the person who made it can read it, for 24 hours; the first read marks it opened. |
+| `app_records_verify` | an `append_only` collection | `{collection, from_seq?, to_seq?}` answers `{ok, count, first_seq, last_seq, head, broken_at?}`: `head` is the last record's `chain`, the fingerprint an evidence pack prints. At most 100,000 records a walk. |
+| `kula_people` | `people.directory` | `{site?, role?, label?, q?, after?, limit?}` answers `{people: [{id, name, role, sites, labels}], next}`. `id` is the person's [id in your app](#a-persons-id-in-your-app) (`kp_…`); `sites` are location codes, `labels` label ids. Names only. 1 to 200 a page (50). |
+| `kula_channels` | `people.directory` | `{channels: [{id, title, audience: {sites, roles, labels} or null, posting, members}]}`: the channels this person may see (every channel for the owner or an admin). |
+| `kula_card_post` | `inbox.cards` | Posts a card ([App cards](#app-cards)). Answers `{card_id, thread_id, reached, replayed}`; `thread_id` is the channel's, or the one person's thread when the card reached one person. |
+| `kula_card_update` | `inbox.cards` | `{card_id, card, if_version?}` replaces the words, status line, tone, photo and buttons; `version` rises. Answers `{card}`. Moves no thread and tells nobody; open phones redraw it. |
+| `kula_card_withdraw` | `inbox.cards` | `{card_id, line?}` (80 characters; "Withdrawn by <app>" when none). Answers `{card}`. Its reminders stop. |
+| `kula_card_get` | `inbox.cards` | `{card_id}` answers `{card, reached, delivered, read, pressed: {<button id>: n}}`. |
+| `kula_card_events` | `inbox.card_events` | `{after?, card_id?, limit?}` answers, oldest first, `{events: [{id, card_id, person, kind, button?, at, device?}], next}`: `kind` is `delivered`, `read`, `opened`, `pressed`, `reminded` or `escalated`, `device` `phone`, `mac` or `shared device`, `person` the person's id in your app. Pass `next` as `after`. Up to 200 a page. |
+| `kula_card_remind` | `inbox.remind` | `{card_id, people?: ["kp_…"], words?}` sends one reminder now to each of them (else everyone it reached) who has not pressed the card's `until_pressed` button (any button when it has none), at most once a day per card per person. Answers `{reminded, skipped}`. |
+| `kula_mail_send` | `mail.send` | `{to: ["auditor@example.com"], subject, words, files?: ["af_…"]}`: up to 5 addresses, a subject of 200 characters, your own files (25 MB in all). Answers `{sent, message_id}`; `sent: false` means it is queued and Kula keeps trying. Audited `ops.app_mail_send` with counts only. |
 | `jobs_add`, `jobs_cancel`, `jobs_list_own`, `jobs_events` | `jobs.*` | Put a job on the studio's Work list, as the older model does: same arguments and answers as the older model's `jobs.add` and the rest. Any person who holds one of your permissions may use them; a look-only sign-in only reads. |
 
 ### Records
@@ -673,6 +691,68 @@ A record is a JSON object of at most 64 KB in one of your collections:
 - **batch** `{ops: [{op: "put", …}, {op: "delete", …}]}`: all or nothing.
 
 `created_by` and `updated_by` are people's names, never ids.
+
+### Append-only collections
+
+A collection with `"append_only": true` keeps each record as it was first
+written. Kula holds it, not your app, so an auditor can rely on it whatever app
+wrote the record:
+
+- A put with an `id` that exists, a delete and a batch with either are refused
+  with `append_only`. A put with no `id`, or a new one, is kept.
+- Each record carries `seq`, rising by one within the collection, and `chain`:
+  the lowercase hex SHA-256 of the previous record's `chain` (empty for the
+  first) joined to this record's canonical JSON, `{"data":…,"id":…,"seq":…}`
+  with keys sorted at every level, no spaces, and the data as Kula keeps it
+  (Postgres `jsonb`'s form: numbers as written, keys de-duplicated). A gap or a
+  changed record breaks the chain; `app_records_verify` walks it.
+- A trigger in the studio's database refuses a change to a kept record, below
+  Kula's own code.
+- Turning `append_only` on or off is a manifest change the owner approves
+  again. Turning it off never unlocks a record already written.
+- Kept records are not removed (the studio's 1, 3 or 7 years is not built
+  yet), even after the app is removed. When the studio leaves Kula they go
+  with it.
+
+### App cards
+
+A card is a message from your app in people's Inbox, drawn by the Kula app
+from these words, with your app's name always on it:
+
+```json
+{"to": {"channel": "th_…"},
+ "card": {"title": "New opening checklist from Monday", "summary": "Two steps added at the front desk.",
+          "status_line": "12 of 30 have read it", "tone": "attention", "photo": "af_…",
+          "buttons": [{"id": "ack", "label": "Got it", "style": "primary"},
+                      {"id": "open", "label": "Read it", "opens": "app"}]},
+ "urgent": false,
+ "reminders": {"until_pressed": "ack", "first_after_hours": 24, "every_hours": 24, "max": 3,
+               "then_tell": "managers", "stop_at": "2026-12-31T00:00:00Z"},
+ "client_ref": "…"}
+```
+
+- `to` is a channel (`kula_channels`) or `{"audience": {"sites": [], "roles":
+  [], "labels": [], "people": ["kp_…"]}}`: everyone a site, role or label
+  covers, and the people named. A card to an audience goes to each person in
+  their own thread with your app, where only your app says anything.
+- `title` 1 to 80 characters, `summary` 600, `status_line` 80, `tone`
+  `neutral`, `attention` or `done`, `photo` one of your own photos, up to 3
+  buttons: `id`, `label` (24), `style` `primary` or `secondary`, and `opens:
+  "app"` for one that opens your website signed in on `?kula_card=<card id>`.
+  Any other button is a press, which the person makes once (a second press of
+  the same button changes nothing; another button replaces it).
+- `urgent` breaks through quiet hours (mute and block still hold): the owner
+  or an admin only, 3 a day.
+- Reminders are Kula's job: a short line from your app, linked to the card, to
+  each person who has not pressed `until_pressed`, `first_after_hours` (4 or
+  more) after the card, then every `every_hours` (4 or more), `max` times (5 at
+  most), until `stop_at` or the card is withdrawn. Quiet hours hold. With
+  `then_tell: "managers"`, once a person's reminders are spent the managers of
+  their site are sent one line naming who is still waiting.
+- A card changed with `kula_card_update` is redrawn in place; it does not
+  move the thread or notify anyone. Only a new card does.
+- Report, Block and the wording check do not apply to cards: an owner removes
+  an app, not a message.
 
 ### Files
 
@@ -731,6 +811,18 @@ column says.
 | Hand-overs | Photos; `fields`; `understanding` | 4; 16 KB; 16 KB | Refused |
 | Hand-overs | One field's text; what was said; a location | 2000; 2000; 80 characters | Refused |
 | Hand-overs | Waiting unopened, per person | 20 | `cap_reached` |
+| Cards | New cards | 50 a day | `cap_reached` |
+| Cards | Title; summary; status line; button label | 80; 600; 80; 24 characters | `invalid` |
+| Cards | Buttons | 3 | `invalid` |
+| Cards | Updates to one card | 1 a minute, 200 in all | `rate_limited`; `cap_reached` |
+| Cards | Audience reached by one card | 2,000 people | `invalid` |
+| Reminders | Per card per person | 5 scheduled, plus 1 tapped nudge a day | Not sent |
+| Reminders | First reminder | at least 4 hours after the card | `invalid` |
+| Urgent | Urgent cards | 3 a day, owner or admin sign-in only | `not_permitted` |
+| Card events | Kept | 400 days | Gone |
+| People | A list page | 1 to 200 (50) | Clamped |
+| Email | Emails; addresses per email; attachments | 20 a day; 5; 25 MB | `cap_reached`; `invalid` |
+| Append-only | Kept | until the studio leaves (the studio's 1, 3 or 7 years is not built yet) | — |
 | Jobs | New jobs; open jobs | 50 a day per location; 500 | `cap_reached` |
 | Jobs | Job calls | 120 a minute | `rate_limited` |
 | Jobs | Title; detail; `dedupe_key` | 140; 2000; 160 characters | `invalid` |
@@ -753,6 +845,10 @@ choice). Kula's roles:
 
 A sign-in that can only look (a read-only seat, the demo) is told so by
 `kula_me` and refused every write.
+Looking only belongs to the sign-in, not the person: `kula_me` gives the
+person's own `id`, `name` and `role` with `read_only: true`, and
+`kula_people` lists them once, as themselves; a look-only sign-in is never a
+person of its own.
 
 ### A person's id in your app
 

@@ -9,7 +9,8 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { z } from "zod";
-import type { KulaProduct, XeroContactBill, XeroSuperLine } from "../connection.js";
+import { verifyChain, chainOf } from "../chain.js";
+import { KulaConnection, type KulaProduct, type XeroContactBill, type XeroSuperLine } from "../connection.js";
 import { defineManifest, held, type Manifest } from "../manifest.js";
 import { randomToken } from "../oauth.js";
 
@@ -17,9 +18,77 @@ export interface StandInPerson {
   id: string;
   name: string;
   role: "owner" | "admin" | "manager" | "staff" | "billing";
+  /**
+   * Every sign-in of theirs can only look (a read-only seat). Looking only
+   * belongs to a sign-in: for one look-only sign-in of a person who can
+   * otherwise write, use `signInAs(id, { lookOnly: true })` or
+   * `connectAs(id, { lookOnly: true })`.
+   */
   readOnly?: boolean;
   /** Location codes they work at (none: all). */
   locations?: string[];
+  /** Label ids they hold (`kula_people`, audiences and channels). */
+  labels?: string[];
+}
+
+/** An Inbox channel in the stand-in (`kula_channels`, a card to `{channel}`). */
+export interface StandInChannel {
+  id: string;
+  title: string;
+  /** Who it is for (each list left empty takes in everyone); null: only the people who joined. */
+  audience: { sites?: string[]; roles?: string[]; labels?: string[] } | null;
+  posting?: "everyone" | "managers" | "apps_only";
+  /** Stand-in ids of the people who joined it. */
+  joined?: string[];
+  /** Anyone may join it (so anyone may see it). */
+  joinable?: boolean;
+}
+
+/** A card the stand-in keeps, as Kula keeps it. */
+export interface StandInCard {
+  id: string;
+  version: number;
+  title: string;
+  summary: string;
+  status_line: string;
+  tone: "neutral" | "attention" | "done";
+  photo_file_id: string | null;
+  buttons: { id: string; label: string; style?: string; opens?: string }[];
+  channel_id: string | null;
+  urgent: boolean;
+  reminders: Record<string, unknown> | null;
+  client_ref?: string;
+  withdrawn: { at: string; line: string } | null;
+  created_at: string;
+  updated_at: string;
+  /** Updates made (200 at most). */
+  updates: number;
+  posted_by: string;
+  /** Who it reached, by stand-in id. */
+  reach: Map<string, { thread: string; delivered?: boolean; read?: boolean; pressed?: string; pressed_at?: string; nudged_at?: number }>;
+}
+
+/** Something a person did with a card. */
+export interface StandInCardEvent {
+  id: number;
+  card_id: string;
+  /** Stand-in id (the wire carries their id in the app). */
+  person: string;
+  kind: "delivered" | "read" | "opened" | "pressed" | "reminded" | "escalated";
+  button?: string;
+  at: string;
+  device?: string;
+}
+
+/** An email the stand-in "sent" (`kula_mail_send`). */
+export interface StandInMail {
+  message_id: string;
+  to: string[];
+  subject: string;
+  words: string;
+  files: string[];
+  person: string;
+  at: number;
 }
 
 export interface StandInOptions {
@@ -28,7 +97,10 @@ export interface StandInOptions {
   /** The owner's role map (default: the manifest's own proposal). */
   roles?: Record<string, string[]>;
   base?: string;
-  studio?: { name: string; time_zone: string };
+  /** The studio kula_me gives. Its id (`kw_…`, default: worked out from the app and the name) and region (default "au"): give two studios different ids to test an app that keeps each studio apart. */
+  studio?: { name: string; time_zone: string; id?: string; region?: string };
+  /** The studio's Inbox channels (default: Everyone, and one for each location). */
+  channels?: StandInChannel[];
   locations?: { code: string; name: string }[];
   /** The studio's clubs, with the position Kula found for each (none: not found yet). */
   clubs?: { id: string; name: string; street: string; suburb?: string; postcode?: string; lat?: number; lng?: number }[];
@@ -93,6 +165,8 @@ interface StoredRecord {
   created_by: string;
   updated_at: string;
   updated_by: string;
+  seq?: number;
+  chain?: string;
 }
 
 interface StoredFile {
@@ -218,6 +292,20 @@ export class StandInKula {
   readonly jobs: Record<string, unknown>[] = [];
   /** Who signs in at the next /oauth/authorize (as if they allowed it on their phone). */
   signingIn?: string;
+  /** The next sign-in can only look. */
+  signingLookOnly = false;
+  /** The studio's Inbox channels. */
+  channels: StandInChannel[];
+  /** Cards the app posted, by id. */
+  readonly cards = new Map<string, StandInCard>();
+  /** What people did with the cards, oldest first. */
+  readonly cardEvents: StandInCardEvent[] = [];
+  /** Reminders sent from a tap (`kula_card_remind`), in order. */
+  readonly reminded: { card_id: string; person: string; words: string; at: number }[] = [];
+  /** Emails sent, in order. */
+  readonly mails: StandInMail[] = [];
+  /** Milliseconds added to the clock the cards and emails go by (`advance`). */
+  private offset = 0;
   /** The `login_hint` each /oauth/authorize was sent, oldest first; null when it carried none. */
   readonly loginHints: (string | null)[] = [];
 
@@ -244,9 +332,9 @@ export class StandInKula {
   /** Contacts Kula made in Xero, by company. */
   readonly madeContacts: { site: string; contact_id: string; name: string; abn?: string; email?: string }[] = [];
 
-  private readonly codes = new Map<string, { person: string; challenge: string; redirect: string }>();
-  private readonly access = new Map<string, { person: string; expiresAt: number }>();
-  private readonly refresh = new Map<string, { person: string; used: boolean }>();
+  private readonly codes = new Map<string, { person: string; lookOnly: boolean; challenge: string; redirect: string }>();
+  private readonly access = new Map<string, { person: string; lookOnly: boolean; expiresAt: number }>();
+  private readonly refresh = new Map<string, { person: string; lookOnly: boolean; used: boolean }>();
   private readonly refs = new Map<string, { kind: "record" | "file"; key: string }>();
   private readonly opts: StandInOptions;
   private seq = 0;
@@ -259,12 +347,106 @@ export class StandInKula {
     this.connection = this.base + "/apps/mcp";
     this.roles = opts.roles ?? Object.fromEntries(this.manifest.permissions.map((p) => [p.name, [...p.roles]]));
     this.people = new Map(opts.people.map((p) => [p.id, p]));
+    this.channels = opts.channels ?? [
+      { id: "th_everyone", title: "Everyone", audience: { sites: [], roles: [], labels: [] }, posting: "managers" },
+      ...(opts.locations ?? []).map((l) => ({ id: "th_site_" + l.code, title: l.name, audience: { sites: [l.code], roles: [], labels: [] }, posting: "everyone" as const })),
+    ];
   }
 
-  /** The next sign-in is this person's. */
-  signInAs(personId: string): this {
+  /** The next sign-in is this person's; `lookOnly`: a sign-in of theirs that can only look. */
+  signInAs(personId: string, o: { lookOnly?: boolean } = {}): this {
     this.signingIn = personId;
+    this.signingLookOnly = !!o.lookOnly;
     return this;
+  }
+
+  /**
+   * A connection to the stand-in as this person, signed in without a browser:
+   * for testing what an app does with Kula's tools. Its token refreshes as a
+   * sign-in's does, and is refused once the person may no longer use the app.
+   */
+  connectAs(personId: string, o: { lookOnly?: boolean } = {}): KulaConnection {
+    if (!this.people.has(personId)) throw new Error(`no person "${personId}" in the stand-in`);
+    let access: string | null = null;
+    let refresh = "";
+    const take = (r: { access_token: string; refresh_token: string }) => {
+      access = r.access_token;
+      refresh = r.refresh_token;
+      return access;
+    };
+    return new KulaConnection({
+      url: this.connection,
+      fetch: this.fetch,
+      token: async () => access ?? (this.allowed(this.people.get(personId)) ? take(await this.issue(personId, !!o.lookOnly).json()) : null),
+      refreshed: async () => {
+        const r = this.refresh.get(refresh);
+        if (!r || r.used || !this.allowed(this.people.get(personId))) return null;
+        r.used = true;
+        return take(await this.issue(personId, r.lookOnly).json());
+      },
+    });
+  }
+
+  /** Moves the clock the cards and emails go by on (update spacing, the day's caps, reminders a day apart). */
+  advance(ms: number): void {
+    this.offset += ms;
+  }
+
+  private clock(): number {
+    return Date.now() + this.offset;
+  }
+
+  private card(id: string): StandInCard {
+    const c = this.cards.get(id);
+    if (!c) throw new Error(`no card "${id}"`);
+    return c;
+  }
+
+  private reachOf(cardId: string, personId: string) {
+    const r = this.card(cardId).reach.get(personId);
+    if (!r) throw new Error(`card ${cardId} did not reach ${personId}`);
+    return r;
+  }
+
+  private cardEvent(cardId: string, person: string, kind: StandInCardEvent["kind"], more: { button?: string; device?: string } = {}): void {
+    this.cardEvents.push({ id: this.cardEvents.length + 1, card_id: cardId, person, kind, at: new Date(this.clock()).toISOString(), ...more });
+  }
+
+  /** The person's phone fetched the card (once: delivered). */
+  deliver(cardId: string, personId: string, device = "phone"): void {
+    const r = this.reachOf(cardId, personId);
+    if (r.delivered) return;
+    r.delivered = true;
+    this.cardEvent(cardId, personId, "delivered", { device });
+  }
+
+  /** The person read the thread the card is in (once: read). */
+  read(cardId: string, personId: string, device = "phone"): void {
+    this.deliver(cardId, personId, device);
+    const r = this.reachOf(cardId, personId);
+    if (r.read) return;
+    r.read = true;
+    this.cardEvent(cardId, personId, "read", { device });
+  }
+
+  /** The person tapped a button that opens the app. */
+  open(cardId: string, personId: string, device = "phone"): void {
+    this.reachOf(cardId, personId);
+    this.cardEvent(cardId, personId, "opened", { device });
+  }
+
+  /** The person pressed a button: once (the same again changes nothing; another replaces it). */
+  press(cardId: string, personId: string, button: string, device = "phone"): void {
+    const c = this.card(cardId);
+    const r = this.reachOf(cardId, personId);
+    if (c.withdrawn) throw new Error(`card ${cardId} was withdrawn`);
+    const b = c.buttons.find((x) => x.id === button);
+    if (!b) throw new Error(`card ${cardId} has no button "${button}"`);
+    if (b.opens) return this.open(cardId, personId, device);
+    if (r.pressed === button) return;
+    r.pressed = button;
+    r.pressed_at = new Date(this.clock()).toISOString();
+    this.cardEvent(cardId, personId, "pressed", { button, device });
   }
 
   /**
@@ -384,17 +566,17 @@ export class StandInKula {
       return Response.redirect(back.toString(), 302);
     }
     const code = randomToken(24);
-    this.codes.set(code, { person: person.id, challenge: q.get("code_challenge") as string, redirect });
+    this.codes.set(code, { person: person.id, lookOnly: this.signingLookOnly, challenge: q.get("code_challenge") as string, redirect });
     back.searchParams.set("code", code);
     return Response.redirect(back.toString(), 302);
   }
 
-  private issue(person: string): Response {
+  private issue(person: string, lookOnly: boolean): Response {
     const access = randomToken(24);
     const refresh = randomToken(24);
     const ttl = this.opts.accessTTL ?? 3600;
-    this.access.set(access, { person, expiresAt: Date.now() + ttl * 1000 });
-    this.refresh.set(refresh, { person, used: false });
+    this.access.set(access, { person, lookOnly, expiresAt: Date.now() + ttl * 1000 });
+    this.refresh.set(refresh, { person, lookOnly, used: false });
     return Response.json({ access_token: access, token_type: "Bearer", expires_in: ttl, refresh_token: refresh, scope: "app" });
   }
 
@@ -408,14 +590,14 @@ export class StandInKula {
       if (!c || c.redirect !== form.get("redirect_uri") || (await s256(form.get("code_verifier") ?? "")) !== c.challenge) {
         return deny(400, "invalid_grant", "code is invalid, expired, or already used");
       }
-      return this.issue(c.person);
+      return this.issue(c.person, c.lookOnly);
     }
     if (form.get("grant_type") === "refresh_token") {
       const r = this.refresh.get(form.get("refresh_token") ?? "");
       if (!r || r.used) return deny(400, "invalid_grant", "refresh_token is invalid, expired, or already used");
       r.used = true;
       if (!this.allowed(this.people.get(r.person))) return deny(403, "access_denied", "you can no longer use this app");
-      return this.issue(r.person);
+      return this.issue(r.person, r.lookOnly);
     }
     return deny(400, "unsupported_grant_type", "grant_type must be authorization_code or refresh_token");
   }
@@ -431,20 +613,351 @@ export class StandInKula {
     }
     const person = this.people.get(t.person);
     if (!this.allowed(person)) return Response.json({ error: "not_allowed", message: "This person cannot use this app now." }, { status: 403 });
-    const server = this.server(person);
+    const server = await this.server(person, t.lookOnly);
     const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
     await server.connect(transport);
     return transport.handleRequest(request);
   }
 
-  private now(): string {
-    return new Date(Date.now() + this.seq++).toISOString();
+  /** The studio's people as the app sees them: by their id in it, billing left out (Kula's directory). */
+  private async directory(): Promise<{ person: StandInPerson; pid: string }[]> {
+    const out: { person: StandInPerson; pid: string }[] = [];
+    for (const p of this.people.values()) if (p.role !== "billing") out.push({ person: p, pid: await standInPersonId(this.manifest.app_id, p.id) });
+    return out;
   }
 
-  private server(person: StandInPerson): McpServer {
+  /** Whether an audience takes a person in, as Kula's does: a site, a role and a label all must (an empty one takes in everyone); "owner" takes in admins. */
+  private covers(a: { sites?: string[]; roles?: string[]; labels?: string[] }, p: StandInPerson): boolean {
+    if (p.role === "billing") return false;
+    const roles = a.roles ?? [], sites = a.sites ?? [], labels = a.labels ?? [];
+    if (roles.length && !roles.includes(p.role) && !(p.role === "admin" && roles.includes("owner"))) return false;
+    if (sites.length && p.locations?.length && !p.locations.some((s) => sites.includes(s))) return false;
+    if (labels.length && !(p.labels ?? []).some((l) => labels.includes(l))) return false;
+    return true;
+  }
+
+  private channelMembers(ch: StandInChannel): StandInPerson[] {
+    return [...this.people.values()].filter((p) => p.role !== "billing" && ((ch.audience && this.covers(ch.audience, p)) || (ch.joined ?? []).includes(p.id)));
+  }
+
+  /** FL-0's functions on the app connection: people.directory, inbox.cards, inbox.card_events, inbox.remind, mail.send. */
+  private async inboxTools(server: McpServer, person: StandInPerson, perms: Set<string>, readOnly: boolean): Promise<void> {
+    const m = this.manifest;
+    const fns = new Set<string>(m.functions ?? []);
+    const ownerLevel = person.role === "owner" || person.role === "admin";
+    const holds = (fn: "inbox.cards" | "inbox.remind") => {
+      const p = m.function_permissions?.[fn];
+      return !p || perms.has(p);
+    };
+    const readOnlyNo = () => refuse("read_only", "This sign-in can only look.");
+    const runes = (v: string) => [...v].length;
+    const pidOf = (id: string) => standInPersonId(m.app_id, id);
+
+    if (fns.has("people.directory") && perms.size > 0) {
+      server.registerTool(
+        "kula_people",
+        { description: "The studio's people.", inputSchema: { site: z.string().optional(), role: z.string().optional(), label: z.string().optional(), q: z.string().optional(), after: z.string().optional(), limit: z.number().int().optional() } },
+        async (a) => {
+          const q = (a.q ?? "").trim().toLowerCase();
+          const limit = Math.min(a.limit && a.limit > 0 ? a.limit : 50, 200);
+          let rows = (await this.directory())
+            .filter(({ person: p }) => {
+              if (a.role && p.role !== a.role) return false;
+              if (a.site && p.locations?.length && !p.locations.includes(a.site)) return false;
+              if (a.label && !(p.labels ?? []).includes(a.label)) return false;
+              const n = p.name.toLowerCase();
+              return !q || n.startsWith(q) || n.includes(" " + q);
+            })
+            .map(({ person: p, pid }) => ({ id: pid, name: p.name, role: p.role, sites: p.locations ?? [], labels: [...new Set(p.labels ?? [])] }))
+            .sort((x, y) => (x.name === y.name ? (x.id < y.id ? -1 : 1) : x.name < y.name ? -1 : 1));
+          if (a.after) {
+            const i = rows.findIndex((r) => r.id === a.after);
+            rows = rows.slice(i + 1);
+          }
+          let next = "";
+          if (rows.length > limit) {
+            rows = rows.slice(0, limit);
+            next = rows[limit - 1].id;
+          }
+          return ok({ people: rows, next });
+        },
+      );
+      server.registerTool("kula_channels", { description: "The studio's channels." }, async () => {
+        const channels = this.channels
+          .filter((ch) => ownerLevel || (ch.audience && this.covers(ch.audience, person)) || (ch.joined ?? []).includes(person.id) || ch.joinable)
+          .map((ch) => ({
+            id: ch.id,
+            title: ch.title,
+            audience: ch.audience ? { sites: ch.audience.sites ?? [], roles: ch.audience.roles ?? [], labels: ch.audience.labels ?? [] } : null,
+            posting: ch.posting ?? "everyone",
+            members: this.channelMembers(ch).length,
+          }));
+        return ok({ channels });
+      });
+    }
+
+    const cardOut = (c: StandInCard) => ({
+      id: c.id,
+      version: c.version,
+      app: { id: m.app_id, name: m.name },
+      title: c.title,
+      summary: c.summary,
+      status_line: c.status_line,
+      tone: c.tone,
+      photo_file_id: c.photo_file_id,
+      buttons: c.buttons,
+      channel_id: c.channel_id,
+      urgent: c.urgent,
+      reminders: c.reminders,
+      withdrawn: c.withdrawn ? { at: c.withdrawn.at, line: c.withdrawn.line || `Withdrawn by ${m.name}` } : null,
+      created_at: c.created_at,
+      updated_at: c.updated_at,
+    });
+    const recordObj = z.record(z.string(), z.unknown());
+    // A card's words held to Kula's limits.
+    const words = (raw: Record<string, unknown>): Pick<StandInCard, "title" | "summary" | "status_line" | "tone" | "photo_file_id" | "buttons"> | Result => {
+      const str = (v: unknown) => (typeof v === "string" ? v.trim() : "");
+      const w = { title: str(raw.title), summary: str(raw.summary), status_line: str(raw.status_line), tone: (str(raw.tone) || "neutral") as StandInCard["tone"], photo_file_id: str(raw.photo) || null, buttons: [] as StandInCard["buttons"] };
+      const buttons = Array.isArray(raw.buttons) ? (raw.buttons as Record<string, unknown>[]) : [];
+      if (!w.title) return refuse("invalid", "A card needs a title.");
+      if (runes(w.title) > 80) return refuse("invalid", "A card's title is at most 80 characters.");
+      if (runes(w.summary) > 600) return refuse("invalid", "A card's summary is at most 600 characters.");
+      if (runes(w.status_line) > 80) return refuse("invalid", "A card's status line is at most 80 characters.");
+      if (buttons.length > 3) return refuse("invalid", "A card has at most 3 buttons.");
+      if (!["neutral", "attention", "done"].includes(w.tone)) return refuse("invalid", "A card's tone is neutral, attention or done.");
+      for (const b of buttons) {
+        const id = str(b?.id), label = str(b?.label), style = str(b?.style), opens = str(b?.opens);
+        if (!id || id.length > 40 || w.buttons.some((x) => x.id === id)) return refuse("invalid", "Each button needs its own id.");
+        if (!label || runes(label) > 24) return refuse("invalid", "A button's label is 1 to 24 characters.");
+        if (style && style !== "primary" && style !== "secondary") return refuse("invalid", "A button's style is primary or secondary.");
+        if (opens && opens !== "app") return refuse("invalid", "A button opens the app (opens: app) or is a press.");
+        w.buttons.push({ id, label, ...(style ? { style } : {}), ...(opens ? { opens } : {}) });
+      }
+      if (w.photo_file_id && !this.files.get(w.photo_file_id)?.content_type.startsWith("image/")) return refuse("invalid", "A card's photo is one of this app's own photos (its file id).");
+      return w;
+    };
+    const mine = (id: unknown) => this.cards.get(typeof id === "string" ? id.trim() : "");
+    const notHere = () => refuse("not_found", "That card isn't here.");
+
+    if (fns.has("inbox.cards") && holds("inbox.cards")) {
+      server.registerTool(
+        "kula_card_post",
+        { description: "Post a card in the Inbox.", inputSchema: { to: recordObj, card: recordObj, urgent: z.boolean().optional(), reminders: recordObj.optional(), client_ref: z.string().optional() } },
+        async (a) => {
+          if (readOnly) return readOnlyNo();
+          const w = words(a.card);
+          if ("content" in w) return w;
+          let reminders: Record<string, unknown> | null = null;
+          if (a.reminders) {
+            const r = a.reminders;
+            const until = typeof r.until_pressed === "string" ? r.until_pressed.trim() : "";
+            const first = Number(r.first_after_hours ?? 0), every = Number(r.every_hours ?? 0), most = Number(r.max ?? 0);
+            const tell = typeof r.then_tell === "string" ? r.then_tell.trim() : "";
+            if (until && !w.buttons.some((b) => b.id === until && !b.opens)) return refuse("invalid", "until_pressed names one of the card's press buttons.");
+            if (first < 4) return refuse("invalid", "The first reminder is at least 4 hours after the card.");
+            if (most < 1 || most > 5) return refuse("invalid", "A card sends 1 to 5 reminders.");
+            if (most > 1 && every < 4) return refuse("invalid", "Reminders are at least 4 hours apart.");
+            if (tell && tell !== "managers") return refuse("invalid", 'then_tell is "managers" or nothing.');
+            if (r.stop_at !== undefined && !(Date.parse(String(r.stop_at)) > this.clock())) return refuse("invalid", "stop_at is in the future.");
+            reminders = { ...r, until_pressed: until, first_after_hours: first, every_hours: most === 1 ? Math.max(every, 4) : every, max: most, then_tell: tell };
+          }
+          if (a.urgent) {
+            if (!ownerLevel) return refuse("not_permitted", "Only an owner or an admin can post an urgent card.");
+            const urgentToday = [...this.cards.values()].filter((c) => c.urgent && this.clock() - Date.parse(c.created_at) < 864e5).length;
+            if (urgentToday >= 3) return refuse("not_permitted", "This app has posted 3 urgent cards today, the most it may.");
+          }
+          const to = a.to as { channel?: string; audience?: { sites?: string[]; roles?: string[]; labels?: string[]; people?: string[] } };
+          const channel = typeof to.channel === "string" ? to.channel.trim() : "";
+          let reached: StandInPerson[];
+          if (channel && !to.audience) {
+            const ch = this.channels.find((c) => c.id === channel);
+            if (!ch) return refuse("not_found", "That channel isn't here.");
+            reached = this.channelMembers(ch);
+          } else if (to.audience && !to.channel) {
+            const au = to.audience;
+            const dir = await this.directory();
+            const picked = new Set<string>();
+            for (const pid of au.people ?? []) {
+              const d = dir.find((x) => x.pid === String(pid).trim());
+              if (!d) return refuse("invalid", "One of the people is not someone at the studio (use the ids kula_people gives).");
+              picked.add(d.person.id);
+            }
+            if ((au.sites?.length ?? 0) + (au.roles?.length ?? 0) + (au.labels?.length ?? 0) > 0) for (const d of dir) if (this.covers(au, d.person)) picked.add(d.person.id);
+            reached = [...picked].sort().map((id) => this.people.get(id)!);
+          } else {
+            return refuse("invalid", "to is {channel} or {audience}, one of them.");
+          }
+          const ref = a.client_ref?.trim();
+          const again = ref ? [...this.cards.values()].find((c) => c.client_ref === ref) : undefined;
+          if (again) {
+            const thread = again.channel_id ?? (again.reach.size === 1 ? [...again.reach.values()][0].thread : "");
+            return ok({ card_id: again.id, thread_id: thread, reached: again.reach.size, replayed: true });
+          }
+          if ([...this.cards.values()].filter((c) => this.clock() - Date.parse(c.created_at) < 864e5).length >= 50) return refuse("cap_reached", "An app posts at most 50 cards a day.");
+          if (!channel) {
+            if (!reached.length) return refuse("invalid", "That card would reach nobody.");
+            if (reached.length > 2000) return refuse("invalid", "A card reaches at most 2000 people.");
+          }
+          const at = this.now();
+          const card: StandInCard = {
+            id: "card_" + randomToken(12).toLowerCase(),
+            version: 1,
+            ...w,
+            channel_id: channel || null,
+            urgent: !!a.urgent,
+            reminders,
+            ...(ref ? { client_ref: ref } : {}),
+            withdrawn: null,
+            created_at: at,
+            updated_at: at,
+            updates: 0,
+            posted_by: person.id,
+            reach: new Map(reached.map((p) => [p.id, { thread: channel || `th_app_${m.app_id}_${p.id}` }])),
+          };
+          this.cards.set(card.id, card);
+          this.audit.push({ action: "ops.app_card_post", subject: `${m.app_id}/${card.id}`, person: person.id });
+          const thread = card.channel_id ?? (card.reach.size === 1 ? [...card.reach.values()][0].thread : "");
+          return ok({ card_id: card.id, thread_id: thread, reached: card.reach.size, replayed: false });
+        },
+      );
+      server.registerTool(
+        "kula_card_update",
+        { description: "Change a card.", inputSchema: { card_id: z.string(), card: recordObj, if_version: z.number().int().optional() } },
+        async (a) => {
+          if (readOnly) return readOnlyNo();
+          const w = words(a.card);
+          if ("content" in w) return w;
+          const c = mine(a.card_id);
+          if (!c) return notHere();
+          if (c.withdrawn) return refuse("withdrawn", "That card was withdrawn; post a new one.");
+          if (a.if_version !== undefined && a.if_version !== c.version) return refuse("conflict", `That card has changed since it was read (it is at version ${c.version}).`);
+          if (c.updates >= 200) return refuse("cap_reached", "A card takes at most 200 updates; post a new one.");
+          if (c.updates > 0 && this.clock() - Date.parse(c.updated_at) < 60_000) return refuse("rate_limited", "A card takes at most one update a minute. Try again shortly.");
+          Object.assign(c, w, { version: c.version + 1, updates: c.updates + 1, updated_at: this.now() });
+          this.audit.push({ action: "ops.app_card_update", subject: `${m.app_id}/${c.id}`, person: person.id });
+          return ok({ card: cardOut(c) });
+        },
+      );
+      server.registerTool("kula_card_withdraw", { description: "Withdraw a card.", inputSchema: { card_id: z.string(), line: z.string().optional() } }, async (a) => {
+        if (readOnly) return readOnlyNo();
+        const line = (a.line ?? "").trim();
+        if (runes(line) > 80) return refuse("invalid", "The line is at most 80 characters.");
+        const c = mine(a.card_id);
+        if (!c) return notHere();
+        if (!c.withdrawn) {
+          c.withdrawn = { at: this.now(), line };
+          this.audit.push({ action: "ops.app_card_withdraw", subject: `${m.app_id}/${c.id}`, person: person.id });
+        }
+        return ok({ card: cardOut(c) });
+      });
+      server.registerTool("kula_card_get", { description: "A card and its counts.", inputSchema: { card_id: z.string() } }, async (a) => {
+        const c = mine(a.card_id);
+        if (!c) return notHere();
+        const reach = [...c.reach.values()];
+        const pressed: Record<string, number> = {};
+        for (const r of reach) if (r.pressed) pressed[r.pressed] = (pressed[r.pressed] ?? 0) + 1;
+        return ok({ card: cardOut(c), reached: reach.length, delivered: reach.filter((r) => r.delivered).length, read: reach.filter((r) => r.read).length, pressed });
+      });
+    }
+
+    if (fns.has("inbox.card_events") && perms.size > 0) {
+      server.registerTool(
+        "kula_card_events",
+        { description: "What happened to the app's cards.", inputSchema: { after: z.string().optional(), card_id: z.string().optional(), limit: z.number().int().optional() } },
+        async (a) => {
+          const after = Number.parseInt((a.after ?? "").trim(), 10) || 0;
+          const limit = a.limit && a.limit > 0 && a.limit <= 200 ? a.limit : 200;
+          const card = (a.card_id ?? "").trim();
+          const kept = this.cardEvents.filter((e) => e.id > after && (!card || e.card_id === card) && this.clock() - Date.parse(e.at) < 400 * 864e5);
+          const page = kept.slice(0, limit);
+          const events = await Promise.all(
+            page.map(async (e) => ({ id: String(e.id), card_id: e.card_id, person: await pidOf(e.person), kind: e.kind, ...(e.button ? { button: e.button } : {}), at: e.at, ...(e.device ? { device: e.device } : {}) })),
+          );
+          return ok({ events, next: kept.length > limit ? String(page[page.length - 1].id) : "" });
+        },
+      );
+    }
+
+    if (fns.has("inbox.remind") && holds("inbox.remind")) {
+      server.registerTool(
+        "kula_card_remind",
+        { description: "Remind people now.", inputSchema: { card_id: z.string(), people: z.array(z.string()).optional(), words: z.string().optional() } },
+        async (a) => {
+          if (readOnly) return readOnlyNo();
+          let said = (a.words ?? "").trim();
+          if (runes(said) > 300) return refuse("invalid", "A reminder is at most 300 characters.");
+          const c = mine(a.card_id);
+          if (!c) return notHere();
+          if (c.withdrawn) return refuse("withdrawn", "That card was withdrawn.");
+          said ||= `Reminder: ${c.title}`;
+          const want = new Set<string>();
+          if (a.people?.length) {
+            const dir = await this.directory();
+            for (const pid of a.people) {
+              const d = dir.find((x) => x.pid === pid.trim());
+              if (d) want.add(d.person.id);
+            }
+          }
+          const until = typeof c.reminders?.until_pressed === "string" ? c.reminders.until_pressed : "";
+          let reminded = 0, skipped = 0;
+          for (const [who, r] of c.reach) {
+            if (want.size && !want.has(who)) continue;
+            const done = until ? r.pressed === until : !!r.pressed;
+            if (done || (r.nudged_at !== undefined && this.clock() - r.nudged_at < 864e5)) {
+              skipped++;
+              continue;
+            }
+            r.nudged_at = this.clock();
+            this.reminded.push({ card_id: c.id, person: who, words: said, at: this.clock() });
+            this.cardEvent(c.id, who, "reminded");
+            reminded++;
+          }
+          if (reminded) this.audit.push({ action: "ops.app_card_remind", subject: `${m.app_id}/${c.id}`, person: person.id });
+          return ok({ reminded, skipped });
+        },
+      );
+    }
+
+    if (fns.has("mail.send") && ownerLevel) {
+      server.registerTool(
+        "kula_mail_send",
+        { description: "Send an email.", inputSchema: { to: z.array(z.string()), subject: z.string(), words: z.string(), files: z.array(z.string()).optional() } },
+        async (a) => {
+          if (readOnly) return readOnlyNo();
+          const subject = a.subject.trim(), said = a.words.trim();
+          const to = [...new Set(a.to.map((x) => x.trim()).filter(Boolean))];
+          if (!to.length || to.length > 5) return refuse("invalid", "An email goes to 1 to 5 addresses.");
+          if (!subject || runes(subject) > 200) return refuse("invalid", "A subject is 1 to 200 characters.");
+          if (!said || runes(said) > 20000) return refuse("invalid", "An email needs words.");
+          for (const x of to) if (!/^[^\s@<>(),;:"]+@[^\s@<>(),;:"]+$/.test(x)) return refuse("invalid", `"${x}" is not an email address.`);
+          const files = [...new Set((a.files ?? []).map((x) => x.trim()).filter(Boolean))];
+          let bytes = 0;
+          for (const id of files) {
+            const f = this.files.get(id);
+            if (!f) return refuse("invalid", "One of the files is not this app's.");
+            bytes += f.size;
+          }
+          if (bytes > 25 << 20) return refuse("invalid", "An email's files are 25 MB at most.");
+          const tz = this.opts.studio?.time_zone ?? "Australia/Melbourne";
+          const day = (ms: number) => new Intl.DateTimeFormat("en-CA", { timeZone: tz, year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date(ms));
+          if (this.mails.filter((x) => day(x.at) === day(this.clock())).length >= 20) return refuse("cap_reached", "This app has sent 20 emails today, the most it may.");
+          const mail: StandInMail = { message_id: "em_" + randomToken(12).toLowerCase(), to, subject, words: said, files, person: person.id, at: this.clock() };
+          this.mails.push(mail);
+          this.audit.push({ action: "ops.app_mail_send", subject: `${m.app_id}/${mail.message_id}`, person: person.id });
+          return ok({ sent: true, message_id: mail.message_id });
+        },
+      );
+    }
+  }
+
+  private now(): string {
+    return new Date(this.clock() + this.seq++).toISOString();
+  }
+
+  private async server(person: StandInPerson, lookOnly = false): Promise<McpServer> {
     const m = this.manifest;
     const perms = new Set(held(m, this.roles, person.role));
-    const readOnly = !!person.readOnly;
+    const readOnly = lookOnly || !!person.readOnly;
     const server = new McpServer({ name: "kula-stand-in", version: "0" });
     const name = (id: string) => this.people.get(id)?.name ?? "Someone at the studio";
     const wire = (r: StoredRecord) => ({ ...r, created_by: name(r.created_by), updated_by: name(r.updated_by) });
@@ -452,7 +965,12 @@ export class StandInKula {
     server.registerTool("kula_me", { description: "Who is signed in." }, async () =>
       ok({
         person: { id: await standInPersonId(m.app_id, person.id), name: person.name, role: person.role, read_only: readOnly },
-        studio: this.opts.studio ?? { name: "Stand-in Studio", time_zone: "Australia/Melbourne" },
+        studio: {
+          id: this.opts.studio?.id ?? (await standInId("kw_", m.app_id, this.opts.studio?.name ?? "Stand-in Studio")),
+          name: this.opts.studio?.name ?? "Stand-in Studio",
+          time_zone: this.opts.studio?.time_zone ?? "Australia/Melbourne",
+          region: this.opts.studio?.region ?? "au",
+        },
         app: { id: m.app_id, name: m.name },
         permissions: m.permissions.filter((p) => perms.has(p.name)).map((p) => p.name),
       }),
@@ -916,16 +1434,19 @@ export class StandInKula {
     type Op = { op: "put"; collection: string; id?: string; data: Record<string, unknown>; if_version?: number; client_ref?: string } | { op: "delete"; collection: string; id: string; if_version?: number };
     // One put, one delete, or a batch: a batch always answers {results}, as Kula
     // does, however many changes it carries.
-    const apply = (ops: Op[], batch = false): Result => {
+    const apply = async (ops: Op[], batch = false): Promise<Result> => {
       // All or nothing: work on a copy.
       const next = new Map(this.records);
       const refs = new Map(this.refs);
       const out: Record<string, unknown>[] = [];
+      const appendOnly = (n: string) => !!col(n)?.append_only;
+      const aoRefusal = (n: string) => refuse("append_only", `${n} is append-only: its records are never changed or removed. Write a new record instead.`);
       for (const [i, op] of ops.entries()) {
         const step = (r: Result) => (ops.length > 1 ? refuse((r.structuredContent?.code as string) ?? "invalid", `step ${i + 1}: ${r.content[0].text} (nothing in the batch was written)`) : r);
         const refusal = writeRefusal(op.collection);
         if (refusal) return step(refusal);
         if (op.op === "delete") {
+          if (appendOnly(op.collection)) return step(aoRefusal(op.collection));
           const key = op.collection + "|" + op.id;
           const cur = next.get(key);
           if (!cur) return step(refuse("not_found", "not found"));
@@ -947,6 +1468,7 @@ export class StandInKula {
         const id = op.id ?? "r_" + randomToken(10).toLowerCase();
         const key = op.collection + "|" + id;
         const cur = next.get(key);
+        if (cur && (appendOnly(op.collection) || cur.seq !== undefined)) return step(aoRefusal(op.collection));
         if (op.if_version === 0 && cur) return step(refuse("conflict", `${op.collection} ${id} already exists`));
         if (op.if_version && !cur) return step(refuse("not_found", "not found"));
         if (op.if_version && cur && cur.version !== op.if_version) return step(refuse("conflict", `${op.collection} ${id} has changed since it was read (it is at version ${cur.version})`));
@@ -962,6 +1484,13 @@ export class StandInKula {
         const rec: StoredRecord = cur
           ? { ...cur, data: op.data, version: cur.version + 1, updated_at: at, updated_by: person.id }
           : { collection: op.collection, id, version: 1, data: op.data, created_at: at, created_by: person.id, updated_at: at, updated_by: person.id };
+        if (!cur && appendOnly(op.collection)) {
+          // The next link of the collection's chain, as Kula makes it.
+          let last: StoredRecord | undefined;
+          for (const r of next.values()) if (r.collection === op.collection && r.seq !== undefined && (!last || r.seq > (last.seq ?? 0))) last = r;
+          rec.seq = (last?.seq ?? 0) + 1;
+          rec.chain = await chainOf(last?.chain ?? "", { id, seq: rec.seq, data: JSON.parse(JSON.stringify(op.data)) });
+        }
         next.set(key, rec);
         if (op.client_ref) refs.set(op.client_ref, { kind: "record", key });
         out.push({ record: wire(rec) });
@@ -1021,6 +1550,30 @@ export class StandInKula {
         "app_records_batch",
         { description: "Several changes together.", inputSchema: { ops: z.array(z.record(z.string(), z.unknown())).max(50) } },
         async ({ ops }) => apply(ops as Op[], true),
+      );
+    }
+
+    // Walks an append-only collection's chain, as Kula's app_records_verify does.
+    const chained = cols.filter((c) => c.append_only && perms.has(c.read)).map((c) => c.name);
+    if (chained.length) {
+      server.registerTool(
+        "app_records_verify",
+        { description: "Check an append-only collection's chain.", inputSchema: { collection: z.string(), from_seq: z.number().int().optional(), to_seq: z.number().int().optional() } },
+        async (a) => {
+          if (!chained.includes(a.collection)) return refuse("not_found", "not found");
+          const from = a.from_seq && a.from_seq > 0 ? a.from_seq : 1;
+          const to = a.to_seq && a.to_seq > 0 ? a.to_seq : 0;
+          if (to && to < from) return refuse("invalid", "to_seq is at least from_seq");
+          const all = [...this.records.values()].filter((r) => r.collection === a.collection && r.seq !== undefined);
+          let prev = "";
+          if (from > 1) {
+            const before = all.find((r) => r.seq === from - 1);
+            if (!before) return ok({ ok: false, count: 0, first_seq: 0, last_seq: 0, head: "", broken_at: from - 1 });
+            prev = before.chain ?? "";
+          }
+          const rows = all.filter((r) => (r.seq ?? 0) >= from && (!to || (r.seq ?? 0) <= to)).sort((x, y) => (x.seq ?? 0) - (y.seq ?? 0)).slice(0, 100000);
+          return ok({ ...(await verifyChain(rows, from, prev)) });
+        },
       );
     }
 
@@ -1103,6 +1656,8 @@ export class StandInKula {
       }
     }
 
+    await this.inboxTools(server, person, perms, readOnly);
+
     const jobFns: [string, string, boolean][] = [
       ["jobs.add", "jobs_add", true],
       ["jobs.cancel", "jobs_cancel", true],
@@ -1146,7 +1701,13 @@ export class StandInKula {
  * of the studio's; this one is not, and is for tests only).
  */
 async function standInPersonId(app: string, person: string): Promise<string> {
-  const d = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`kula-stand-in-person\0${app}\0${person}`)));
+  return standInId("kp_", app, person);
+}
+
+/** `kp_` (a person's) or `kw_` (the studio's) and 26 base32 letters, fixed for an app and a key. */
+async function standInId(prefix: "kp_" | "kw_", app: string, key: string): Promise<string> {
+  const domain = prefix === "kp_" ? "kula-stand-in-person" : "kula-stand-in-studio";
+  const d = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`${domain}\0${app}\0${key}`)));
   const alphabet = "abcdefghijklmnopqrstuvwxyz234567";
   let bits = 0, value = 0, out = "";
   for (const byte of d) {
@@ -1157,5 +1718,5 @@ async function standInPersonId(app: string, person: string): Promise<string> {
       bits -= 5;
     }
   }
-  return "kp_" + out;
+  return prefix + out;
 }

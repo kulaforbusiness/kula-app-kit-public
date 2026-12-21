@@ -13,8 +13,34 @@ export const MAPPABLE_ROLES = ["admin", "manager", "staff", "billing"] as const;
 export type Role = (typeof MAPPABLE_ROLES)[number];
 
 /** Kula functions beyond records and files (`kula_me` needs no entry). */
-export const FUNCTIONS = ["kula.locations", "kula.clubs", "kula.club_place", "kula.club_site", "kula.product", "kula.complete", "jobs.add", "jobs.cancel", "jobs.list_own", "jobs.events", "xero.contacts", "xero.bills", "xero.employees"] as const;
+export const FUNCTIONS = [
+  "kula.locations",
+  "kula.clubs",
+  "kula.club_place",
+  "kula.club_site",
+  "kula.product",
+  "kula.complete",
+  "jobs.add",
+  "jobs.cancel",
+  "jobs.list_own",
+  "jobs.events",
+  "xero.contacts",
+  "xero.bills",
+  "xero.employees",
+  "people.directory",
+  "inbox.cards",
+  "inbox.card_events",
+  "inbox.remind",
+  "mail.send",
+] as const;
 export type KulaFunction = (typeof FUNCTIONS)[number];
+
+/**
+ * The functions that take one of the app's permissions (`function_permissions`):
+ * required for each of them the app names, refused for any other.
+ */
+export const PERMISSIONED_FUNCTIONS = ["inbox.cards", "inbox.remind"] as const;
+export type PermissionedFunction = (typeof PERMISSIONED_FUNCTIONS)[number];
 
 /**
  * Kula Intelligence's tools an app may read the studio's data through
@@ -42,6 +68,12 @@ export interface Collection {
   write: string;
   search?: string[];
   unique?: string[];
+  /**
+   * Kula keeps each record as it was first written: a put to an id that
+   * exists and every delete are refused `append_only`, and each record
+   * carries `seq` and `chain`, the hash chain `records(c).verify()` walks.
+   */
+  append_only?: boolean;
 }
 
 /**
@@ -146,6 +178,8 @@ export interface Manifest {
   collections?: Collection[];
   files?: { read: string; write: string };
   functions?: KulaFunction[];
+  /** For `inbox.cards` and `inbox.remind`, each required when named: the permission a person needs to use it. */
+  function_permissions?: Partial<Record<PermissionedFunction, string>>;
   kula_tools?: KulaToolDecl[];
   actions?: Action[];
   skills?: AppSkill[];
@@ -243,6 +277,7 @@ export function defineManifest(m: Manifest): Manifest {
     const unique = fields("unique", c.unique, 4);
     if (search.length) out.search = search;
     if (unique.length) out.unique = unique;
+    if (c.append_only === true) out.append_only = true;
     return out;
   });
   if (m.files) {
@@ -252,6 +287,19 @@ export function defineManifest(m: Manifest): Manifest {
   const functions = [...new Set((m.functions ?? []).map((f) => f.trim()))].sort();
   for (const f of functions) {
     if (!(FUNCTIONS as readonly string[]).includes(f)) fail(`"${f}" is not a function Kula offers an app; they are ${FUNCTIONS.join(", ")}`);
+  }
+
+  const fnPerms: Partial<Record<PermissionedFunction, string>> = {};
+  for (const [rawFn, rawPerm] of Object.entries(m.function_permissions ?? {})) {
+    const fn = rawFn.trim();
+    const p = String(rawPerm ?? "").trim();
+    if (!(PERMISSIONED_FUNCTIONS as readonly string[]).includes(fn)) fail(`function_permissions: "${fn}" takes no permission; only ${PERMISSIONED_FUNCTIONS.join(" and ")} do`);
+    if (!functions.includes(fn)) fail(`function_permissions names "${fn}", which functions does not`);
+    if (!perms.has(p)) fail(`function_permissions: ${fn} needs "${p}", which is not one of the app's permissions`);
+    fnPerms[fn as PermissionedFunction] = p;
+  }
+  for (const fn of PERMISSIONED_FUNCTIONS) {
+    if (functions.includes(fn) && !fnPerms[fn]) fail(`${fn} needs a permission in function_permissions: only that permission's holders may call it`);
   }
 
   const toolDecls = m.kula_tools ?? [];
@@ -340,6 +388,7 @@ export function defineManifest(m: Manifest): Manifest {
   if (collections.length) out.collections = collections;
   if (m.files) out.files = { read: m.files.read, write: m.files.write };
   if (functions.length) out.functions = functions as KulaFunction[];
+  if (Object.keys(fnPerms).length) out.function_permissions = Object.fromEntries(PERMISSIONED_FUNCTIONS.filter((f) => fnPerms[f]).map((f) => [f, fnPerms[f]]));
   if (kulaTools.length) out.kula_tools = kulaTools;
   if (actions.length) out.actions = actions;
   if (skills.length) out.skills = skills;
